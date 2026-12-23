@@ -1,0 +1,227 @@
+namespace pulse
+
+pub struct WebRequest {
+    pub port: u16 = 0
+    pub method: str
+    pub path: str
+    pub headers: Map<str,str> = Map.new()
+    pub body: str
+}
+
+pub struct WebReply {
+    pub status: u64 = 200
+    pub body: str
+    pub json: bool = false
+    pub html: bool = false
+    pub headers: Map<str,str> = Map.new()
+}
+
+priv const HEADER_LIMIT: u64 = 16384
+priv const BODY_LIMIT: u64 = 1048576
+priv const IO_TIMEOUT_NS: u64 = 5000000000
+
+@derive(Copy)
+priv struct HttpError { status: u64 }
+
+priv struct RequestHead {
+    request: WebRequest
+    length: u64 = 0
+    expect_continue: bool = false
+}
+
+priv fn web_head(text: str) -> RequestHead fails { HttpError } {
+    let lines = text.split("\r\n")
+    if lines.is_empty() { fail HttpError { status: 400 } }
+    let parts = lines[0].split(" ")
+    if parts.len() != 3 || !parts[1].starts_with("/") ||
+        (parts[2] != "HTTP/1.1" && parts[2] != "HTTP/1.0") {
+        fail HttpError { status: 400 }
+    }
+    for i in 0..parts[1].len() {
+        let b = parts[1].byte(i)
+        if b < 33 || b == 127 { fail HttpError { status: 400 } }
+    }
+    match parts[0] {
+        "GET" | "HEAD" | "POST" => {}
+        _ => fail HttpError { status: 405 }
+    }
+    let info = RequestHead {
+        request: WebRequest { method: parts[0].clone(), path: parts[1].clone(), body: "" }
+    }
+    let length_seen = false
+    for i in 1..lines.len() {
+        let pair = lines[i].split_once(":") ?? fail HttpError { status: 400 }
+        if pair.before.is_empty() || pair.before.trim() != pair.before { fail HttpError { status: 400 } }
+        let value = pair.after.trim()
+        let key = std.text.ascii_lower_str(pair.before)
+        info.request.headers.insert(key.clone(),value.clone())
+        match key {
+            "transfer-encoding" => fail HttpError { status: 501 }
+            "expect" => {
+                if std.text.ascii_lower_str(value) != "100-continue" { fail HttpError { status: 417 } }
+                info.expect_continue = true
+            }
+            "content-length" => {
+                if length_seen || value.is_empty() { fail HttpError { status: 400 } }
+                length_seen = true
+                for j in 0..value.len() {
+                    let digit = value.byte(j)
+                    if !std.text.is_ascii_digit(digit) { fail HttpError { status: 400 } }
+                    info.length = info.length * 10 + (digit - '0').to_u64()
+                    if info.length > BODY_LIMIT { fail HttpError { status: 413 } }
+                }
+            }
+            _ => {}
+        }
+    }
+    info
+}
+
+priv fn web_reason(status: u64) -> str {
+    match status {
+        200 => "OK"
+        201 => "Created"
+        202 => "Accepted"
+        204 => "No Content"
+        304 => "Not Modified"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        408 => "Request Timeout"
+        409 => "Conflict"
+        413 => "Content Too Large"
+        417 => "Expectation Failed"
+        422 => "Unprocessable Content"
+        429 => "Too Many Requests"
+        431 => "Request Header Fields Too Large"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        503 => "Service Unavailable"
+        _ => "Response"
+    }
+}
+
+priv fn web_response(reply: WebReply, head: bool) -> std.bytes.Bytes {
+    let status: u64 = if reply.status >= 200 && reply.status <= 599 { reply.status } else { 500 }
+    let result = std.bytes.Bytes.new()
+    result.push_str("HTTP/1.1 $status ${web_reason(status)}\r\nConnection: close\r\n")
+    if status == 405 { result.push_str("Allow: GET, HEAD, POST\r\n") }
+    for (name,value) in reply.headers.entries() {
+        if !(name is "content-type" | "content-length" | "connection" | "transfer-encoding") && valid_header(name,value) {
+            result.push_str("$name: $value\r\n")
+        }
+    }
+    if status == 204 || status == 304 {
+        result.push_str("\r\n")
+    } else {
+        let mime = if reply.json { "application/json" } else if reply.html { "text/html; charset=utf-8" } else { "text/plain; charset=utf-8" }
+        if reply.headers.lookup("content-type") is .Some(custom) && valid_header("content-type",custom) { mime = custom }
+        result.push_str("Content-Type: $mime\r\nContent-Length: ${reply.body.len()}\r\n\r\n")
+        if !head { result.push_str(reply.body) }
+    }
+    result
+}
+
+// A browser may open a connection in advance. Bound reads and writes so one
+// idle client cannot hold up this single-threaded development server forever.
+priv fn web_more(fd: std.os.Fd, mut data: std.bytes.Bytes, remaining: u64, started: u64)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, HttpError } {
+    loop {
+        if std.sys.Clock.now() - started >= IO_TIMEOUT_NS { fail HttpError { status: 408 } }
+        match (try std.sys.Net.recv_upto(fd, mut data, remaining)) {
+            .Ok(0) => fail HttpError { status: 400 }
+            .Ok(_) => return
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail e.clone() }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
+}
+
+priv fn web_send(fd: std.os.Fd, data: std.bytes.Bytes)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let offset: u64 = 0
+    while offset < data.len() {
+        if std.sys.Clock.now() - start >= IO_TIMEOUT_NS { return }
+        match (try std.sys.Net.send_from(fd, data, offset)) {
+            .Ok(0) => return
+            .Ok(n) => offset += n
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail e.clone() }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
+}
+
+priv fn web_read(fd: std.os.Fd) -> WebRequest
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, HttpError } {
+    let data = std.bytes.Bytes.with_capacity(4096)
+    let start = std.sys.Clock.now()
+    let end: u64 = 0
+    loop {
+        if data.len() == HEADER_LIMIT { fail HttpError { status: 431 } }
+        let from = if data.len() > 3 { data.len() - 3 } else { 0 }
+        let remaining = std.num.min(4096, HEADER_LIMIT - data.len())
+        web_more(fd, mut data, remaining, start)?
+        end = std.bytes.find(data, from, data.len(), b"\r\n\r\n")
+        if end < data.len() { break }
+    }
+    let text = std.text.from_utf8_slice(data.view_range(0, end)) ?? fail HttpError { status: 400 }
+    let info = web_head(text)?
+    let total = end + 4 + info.length
+    if info.expect_continue && data.len() < total {
+        let interim = std.bytes.Bytes.new()
+        interim.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+        web_send(fd, interim)?
+    }
+    while data.len() < total {
+        let remaining = total - data.len()
+        web_more(fd, mut data, remaining, start)?
+    }
+    info.request.body = std.text.from_utf8_slice(data.view_range(end + 4, total)) ?? fail HttpError { status: 400 }
+    info.request
+}
+
+priv fn web_exchange(fd: std.os.Fd, handler: WebRequest -> WebReply)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let request = try { web_read(fd)? } catch {
+        HttpError { status } => {
+            let reply = WebReply { status, body: web_reason(status) }
+            web_send(fd, web_response(reply, false))?
+            return
+        }
+        _ => ?
+    }
+    request.port = std.sys.Net.local_port(fd)?
+    let reply = handler(request)
+    web_send(fd, web_response(reply, request.method == "HEAD"))?
+}
+
+priv fn web_loop(port: u16, handler: WebRequest -> WebReply)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let actual = std.sys.Net.local_port(listener)?
+    std.sys.Stdio.write_out("Listening at http://127.0.0.1:$actual/\n")?
+    while true {
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        if (try web_exchange(fd, handler)) is .Err(e) {
+            if !(e.kind is .BrokenPipe) { std.sys.Stdio.eprintln("pulse serve: ${e.kind.message()}") }
+        }
+    }
+}
+
+pub fn serve_local(port: u16, handler: WebRequest -> WebReply) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    if (try web_loop(port, handler)) is .Err(e) {
+        std.sys.Stdio.eprintln("pulse serve: 127.0.0.1:$port: ${e.kind.message()}")
+        return 1
+    }
+    0
+}

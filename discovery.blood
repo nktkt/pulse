@@ -1,0 +1,77 @@
+namespace pulse
+
+priv fn test_source(name: str, explicit: bool) -> bool {
+    let .Some(ext) = std.path.extension_view(name) else { return false }
+    match ext {
+        "ts" | "mts" | "cts" => if name.ends_with(".d.$ext") { return false }
+        "js" | "mjs" | "cjs" | "jsx" | "tsx" => {}
+        _ => return false
+    }
+    if explicit { return true }
+    let stem = name[..name.len() - ext.len() - 1]
+    stem == "test" || stem == "spec" ||
+        stem.ends_with(".test") || stem.ends_with(".spec") ||
+        stem.ends_with("_test") || stem.ends_with("_spec")
+}
+
+priv fn skipped_test_dir(name: str) -> bool {
+    match name {
+        "node_modules" | ".git" | "dist" | "build" | "coverage" | ".pulse-cache" | ".blood" => true
+        _ => false
+    }
+}
+
+// The stack holds directories only. Following links only for explicit arguments
+// avoids cycles during discovery and keeps aliases from running twice.
+pub fn discover_tests(paths: Vec<str>) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let cwd = match (try std.sys.Fs.resolve(".")) {
+        .Ok(path) => path
+        .Err(e) => return .Err("Cannot resolve working directory: $e")
+    }
+    let dirs: Vec<str> = []
+    let visited = Set.new<str>()
+    let files = Set.new<str>()
+    if paths.is_empty() { dirs.push(cwd.clone()) }
+    for arg in paths {
+        let path = match (try std.sys.Fs.resolve(arg)) {
+            .Ok(p) => p
+            .Err(e) => return .Err("Cannot resolve test path '$arg': $e")
+        }
+        let info = match (try std.sys.Fs.stat(path)) {
+            .Ok(meta) => meta
+            .Err(e) => return .Err("Cannot read test path '$arg': $e")
+        }
+        match info.kind {
+            .Dir => dirs.push(move path)
+            .File if test_source(path, true) => { let _ = files.insert(move path) }
+            _ => return .Err("Expected a JS or TS file or directory: $arg")
+        }
+    }
+    while !dirs.is_empty() {
+        let dir = dirs.pop() ?? break
+        if !visited.insert(dir.clone()) { continue }
+        let entries = match (try std.sys.Fs.list(dir)) {
+            .Ok(xs) => xs
+            .Err(e) => return .Err("Cannot list tests in '$dir': $e")
+        }
+        let base = if dir == "." { "" } else { dir }
+        for entry in entries {
+            match entry.kind {
+                .Dir if !skipped_test_dir(entry.name) => dirs.push(std.path.join(base, entry.name))
+                .File if test_source(entry.name, false) => {
+                    let _ = files.insert(std.path.join(base, entry.name))
+                }
+                _ => {}
+            }
+        }
+    }
+    let result: Vec<str> = []
+    for path in files.items_view() {
+        let rel = std.path.relative(cwd, path)
+        // Outside the project, retain the full path. Prefix local paths to
+        // disambiguate test names that look like command line switches.
+        result.push(if rel.starts_with("../") || rel.starts_with("/") { path.clone() } else { "./$rel" })
+    }
+    result.sort()
+    .Ok(move result)
+}

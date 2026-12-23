@@ -1,0 +1,307 @@
+namespace pulse
+
+// Objects and closures are handles into the current execution. Copying a variable
+// never deep-copies an object, and closures can retain a caller's environment.
+@derive(Eq)
+pub enum Val {
+    Undef, Null, Bool { b: bool }, Num { n: f64 }, Str { s: str },
+    Obj { index: u64 }, Func { index: u64 }, Native { name: str },
+    Resolver { id: u64, reject: bool }
+}
+
+pub struct Cell {
+    stream: Option<u64> = .None
+    tag: str = "object"
+    promise: u64 = 0
+    buffer: BufferView = BufferView {}
+    items: Vec<Val> = []
+    fields: Map<str, Val> = Map.new()
+}
+
+pub struct Scope {
+    parent: u64 = 0
+    vars: Map<str, Val> = Map.new()
+    captured: bool = false
+    boundary: bool = false
+    constants: Set<str> = Set.new()
+}
+
+pub struct Closure {
+    scope: u64
+    node: Js
+}
+
+pub struct Fault {
+    msg: str = ""
+    kind: str = "error"
+    value: Val = .Undef
+    line: u64 = 0
+}
+
+pub struct Machine {
+    threads: ThreadState = ThreadState {}
+    workers: Vec<Machine> = []
+    streams: StreamRuntime = StreamRuntime {}
+    heap: Vec<Cell> = []
+    buffers: Vec<Vec<u8>> = []
+    scopes: Vec<Scope> = [Scope {}]
+    funcs: Vec<Closure> = []
+    depth: u64 = 0
+    started: u64 = 0
+    passed: u64 = 0
+    failed: u64 = 0
+    filter: str = ""
+    group: str = ""
+    server: Val = .Undef
+    handler: Val = .Undef
+    events: EventLoop = EventLoop {}
+    trace: AsyncTrace = AsyncTrace {}
+    react: ReactState = ReactState {}
+    dom: DomState = DomState {}
+}
+
+pub fn Machine.alloc(mut vm: Machine, move cell: Cell) -> Val {
+    let i = vm.heap.len()
+    vm.heap.push(move cell)
+    .Obj(i)
+}
+
+pub fn Machine.array(mut vm: Machine, move items: Vec<Val>) -> Val {
+    vm.alloc(Cell { tag: "array", items })
+}
+
+pub fn Machine.bind(mut vm: Machine, scope: u64, name: str, move value: Val) {
+    vm.scopes[scope].vars.insert(name.clone(), move value)
+}
+
+pub fn Machine.owner(vm: Machine, scope: u64, name: str) -> Option<u64> {
+    let i = scope
+    loop {
+        if vm.scopes[i].vars.contains(name) { return .Some(i) }
+        if i == 0 { return .None }
+        i = vm.scopes[i].parent
+    }
+}
+
+pub fn Machine.variable(vm: Machine, scope: u64, name: str) -> Val fails { Fault } {
+    if vm.owner(scope, name) is .Some(i) { return vm.scopes[i].vars.lookup(name) ?? .Undef }
+    match name {
+        "true" => .Bool(true)
+        "false" => .Bool(false)
+        "null" => .Null
+        "undefined" | "this" => .Undef
+        "Infinity" => .Num(std.f64.INFINITY)
+        "NaN" => .Num(std.f64.NAN)
+        "console" | "Math" | "JSON" | "Number" | "String" | "Boolean" | "parseInt" | "parseFloat" |
+        "Error" | "TypeError" | "RangeError" | "Object" | "Array" | "Date" | "Response" | "URL" |
+        "setInterval" | "clearInterval" | "setImmediate" | "clearImmediate" |
+        "Promise" | "setTimeout" | "clearTimeout" | "queueMicrotask" |
+        "test" | "it" | "describe" | "expect" | "assert" => .Native(name.clone())
+        _ => fail Fault { msg: "ReferenceError: $name is not defined" }
+    }
+}
+
+pub fn Machine.closure(mut vm: Machine, scope: u64, node: Js) -> Val {
+    let i = scope
+    while i > 0 && !vm.scopes[i].captured {
+        vm.scopes[i].captured = true
+        i = vm.scopes[i].parent
+    }
+    let index = vm.funcs.len()
+    vm.funcs.push(Closure { scope, node: node.clone() })
+    .Func(index)
+}
+
+pub fn Val.truth(v: Val) -> bool {
+    match v {
+        .Bool(b) => b
+        .Null | .Undef => false
+        .Num(n) => n != 0.0 && !n.is_nan()
+        .Str(s) => !s.is_empty()
+        _ => true
+    }
+}
+
+pub fn Val.number(v: Val) -> f64 {
+    match v {
+        .Num(n) => n
+        .Bool(b) => if b { 1.0 } else { 0.0 }
+        .Null => 0.0
+        .Str(s) => if s.trim().is_empty() { 0.0 } else { std.num.parse_f64(s.trim()) ?? std.f64.NAN }
+        _ => std.f64.NAN
+    }
+}
+
+pub fn Val.js_type(v: Val) -> str {
+    match v {
+        .Undef => "undefined"
+        .Str(_) => "string"
+        .Num(_) => "number"
+        .Bool(_) => "boolean"
+        .Native(name) if name is "Math" | "JSON" | "console" | "fs" | "fs.promises" | "path" | "path.posix" |
+            "worker_threads" | "perf_hooks" | "performance" | "module" | "process.stdout" | "process.stderr" | "querystring" | "string_decoder" | "os" | "util" | "http" | "url" | "buffer" | "timers" | "timers.promises" | "React" | "ReactDOM" | "ReactServer" | "ReactClient" | "JSXRuntime" => "object"
+        .Func(_) | .Native(_) | .Resolver { .. } => "function"
+        _ => "object"
+    }
+}
+
+pub fn js_num_text(n: f64) -> str {
+    if n.is_nan() { return "NaN" }
+    if n.is_infinite() { return if n < 0.0 { "-Infinity" } else { "Infinity" } }
+    if n.abs() < 9.0e18 && n == n.trunc() { return "${n.to_i64()}" }
+    std.json.encode(n)
+}
+
+pub fn Machine.display(vm: Machine, v: Val) -> str {
+    match v {
+        .Undef => "undefined"
+        .Null => "null"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Str(s) => s.clone()
+        .Num(n) => js_num_text(n)
+        .Func(_) | .Native(_) | .Resolver { .. } => "[Function]"
+        .Obj(i) if vm.heap[i].tag == "buffer" => buffer_decode(vm.buffer_bytes(v) ?? [],"utf8") ?? ""
+        .Obj(i) if vm.heap[i].tag == "jsx" => "[React element]"
+        .Obj(i) if vm.heap[i].tag == "error" => {
+            let name = vm.get_prop(v,"name")
+            let msg = vm.get_prop(v,"message")
+            let .Str(title) = name else { return "Error" }
+            let .Str(detail) = msg else { return title }
+            if detail.is_empty() { title } else { "$title: $detail" }
+        }
+        .Obj(_) => vm.json(v)
+    }
+}
+
+pub fn Machine.json(vm: Machine, v: Val) -> str {
+    let ancestors: Vec<u64> = []
+    vm.json_walk(v,mut ancestors)
+}
+
+priv fn Machine.json_walk(vm: Machine, v: Val, mut ancestors: Vec<u64>) -> str {
+    if ancestors.len() > 64 { return "null" }
+    match v {
+        .Undef | .Func(_) | .Native(_) | .Resolver { .. } => "null"
+        .Str(s) => std.json.encode(s)
+        .Num(n) if !n.is_finite() => "null"
+        .Obj(i) => {
+            if ancestors.contains(i) { return "null" }
+            ancestors.push(i)
+            defer { let _ = ancestors.pop() ?? 0 }
+            let cell = vm.heap[i]
+            if cell.tag == "buffer" { return vm.buffer_json(v) }
+            let parts: Vec<str> = []
+            if cell.tag == "array" {
+                for item in cell.items { parts.push(vm.json_walk(item,mut ancestors)) }
+                return "[${std.text.join(parts, ",")}]"
+            }
+            for key in cell.fields.keys_view() {
+                let item = cell.fields.lookup(key) ?? .Undef
+                if item is .Undef | .Func(_) | .Native(_) | .Resolver { .. } { continue }
+                parts.push("${std.json.encode(key)}:${vm.json_walk(item,mut ancestors)}")
+            }
+            "{${std.text.join(parts, ",")}}"
+        }
+        _ => vm.display(v)
+    }
+}
+
+pub fn Machine.from_json(mut vm: Machine, value: std.json.Value) -> Val {
+    match value {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Str(s) => .Str(s.clone())
+        .Number(_) => .Num(value.as_f64() ?? std.f64.NAN)
+        .List { items } => {
+            let arr: Vec<Val> = []
+            for i in 0..items.len() { arr.push(vm.from_json(items.get(i))) }
+            vm.array(move arr)
+        }
+        .Object { keys, values } => {
+            let cell = Cell {}
+            for i in 0..keys.len() {
+                cell.fields.insert(keys.get(i).clone(), vm.from_json(values.get(i)))
+            }
+            vm.alloc(move cell)
+        }
+    }
+}
+
+pub fn char_values(s: str) -> Vec<Val> {
+    let chars: Vec<Val> = []
+    for c in s.chars() {
+        let ch = ""
+        std.text.push_char(mut ch, c)
+        chars.push(.Str(move ch))
+    }
+    chars
+}
+
+pub fn Machine.get_prop(vm: Machine, target: Val, key: str) -> Val {
+    if dom_prop(vm,target,key) is .Some(v) { return v }
+    if stream_prop(vm,target,key) is .Some(value) { return value }
+    if core_prop(vm,target,key) is .Some(value) { return value }
+    if fs_prop(vm,target,key) is .Some(value) { return value }
+    if target is .Native(name) && name == "worker_threads" { return vm.thread_prop(key) }
+    if compat_prop(target,key) is .Some(v) { return v }
+    match target {
+        .Obj(i) => {
+            let cell = vm.heap[i]
+            if cell.fields.lookup(key) is .Some(value) { return value }
+            if cell.tag == "array" {
+                if key == "length" { return .Num(cell.items.len().to_f64()) }
+                if index_key(key) is .Some(n) { return cell.items.get_cloned(n) ?? .Undef }
+                if key is "push" | "pop" | "join" | "includes" | "indexOf" | "map" | "filter" | "reduce" |
+                    "forEach" | "every" | "some" | "find" | "slice" | "at" | "reverse" { return .Native("Array.$key") }
+            }
+            if cell.tag == "promise" && key == "constructor" { return .Native("Promise") }
+            if cell.tag == "promise" && (key is "then" | "catch" | "finally") {
+                return .Native("promise.$key")
+            }
+            if cell.tag == "expect" { return .Native("expect.$key") }
+            .Undef
+        }
+        .Native(name) if name == "Math" && key == "PI" => .Num(3.141592653589793)
+        .Native(name) if name == "Math" && key == "E" => .Num(2.718281828459045)
+        .Native(name) => .Native("$name.$key")
+        .Str(s) => {
+            if key == "length" { return .Num(char_values(s).len().to_f64()) }
+            if index_key(key) is .Some(n) { return char_values(s).get_cloned(n) ?? .Undef }
+            if key is "toUpperCase" | "toLowerCase" | "trim" | "startsWith" | "endsWith" | "includes" |
+                "split" | "slice" | "replaceAll" | "repeat" | "at" | "toString" { return .Native("String.$key") }
+            .Undef
+        }
+        .Num(_) | .Bool(_) if key == "toString" => .Native("String.toString")
+        _ => .Undef
+    }
+}
+
+pub fn Machine.set_prop(mut vm: Machine, target: Val, key: str, move value: Val) fails { Fault } {
+    if vm.dom_set(target,key,value)? { return }
+    let .Obj(i) = target else { fail Fault { msg: "Cannot set '$key' on this value" } }
+    if vm.heap[i].tag == "buffer" && vm.set_buffer_byte(i,key,value) { return }
+    if vm.heap[i].tag == "array" {
+        if index_key(key) is .Some(n) {
+            if n > 1000000 { fail Fault { msg: "Array index exceeds Pulse limit" } }
+            while vm.heap[i].items.len() <= n { vm.heap[i].items.push(.Undef) }
+            vm.heap[i].items[n] = move value
+            return
+        }
+        if key == "length" { fail Fault { msg: "Assigning array length is unsupported" } }
+    }
+    vm.heap[i].fields.insert(key.clone(), move value)
+}
+
+test "value handles preserve identity and JSON" {
+    let vm = Machine {}
+    let obj = vm.from_json(std.json.Value.parse(r#"{"x":[42,true,"こんにちは"]}"#)?)
+    let xs = vm.get_prop(obj, "x")
+    assert vm.display(vm.get_prop(xs, "0")) == "42"
+    vm.set_prop(xs, "0", .Num(3.5))?
+    assert vm.display(obj) == r#"{"x":[3.5,true,"こんにちは"]}"#
+}
+
+priv fn index_key(key: str) -> Option<u64> {
+    let n: Option<u64> = try std.num.parse_u64(key)
+    n
+}

@@ -1,0 +1,79 @@
+namespace pulse
+
+// Only tokenize a single Pulse invocation. Nothing is passed to a shell.
+// A quoted empty word is a real argument, even though its buffer is empty.
+pub fn script_args(script: str, extra: Vec<str>) -> Result<Vec<str>, str> {
+    let words: Vec<str> = []
+    let token = std.bytes.Bytes.new()
+    let started = false
+    let quote: u8 = 0
+    let escaped = false
+    for i in 0..script.len() {
+        let ch = script.byte(i)
+        if ch == '\r' || ch == '\n' || ch == 0 {
+            return .Err("A package script must be one line without NUL bytes")
+        }
+        if escaped {
+            token.push_byte(ch)
+            escaped = false
+            continue
+        }
+        if ch == '\\' && quote != '\'' {
+            escaped = true
+            started = true
+            continue
+        }
+        if quote != '\'' && (ch == '$' || ch == '`') {
+            return .Err("Shell substitutions are unsupported in package scripts")
+        }
+        if quote != 0 {
+            if ch == quote { quote = 0 } else { token.push_byte(ch) }
+            continue
+        }
+        match ch {
+            ' ' | '\t' => {
+                if started {
+                    words.push(token.to_str() ?? return .Err("Invalid script argument"))
+                    token.clear()
+                    started = false
+                }
+            }
+            '\'' | '"' => {
+                quote = ch
+                started = true
+            }
+            ';' | '|' | '&' | '>' | '<' | '(' | ')' =>
+                return .Err("Shell operators are unsupported in package scripts")
+            _ => {
+                token.push_byte(ch)
+                started = true
+            }
+        }
+    }
+    if escaped || quote != 0 { return .Err("Unclosed quote or trailing escape in package script") }
+    if started { words.push(token.to_str() ?? return .Err("Invalid script argument")) }
+    if words.len() < 2 || words[0] != "pulse" {
+        return .Err("Package scripts must start with 'pulse' followed by a command or file")
+    }
+    let args = words.slice(1, words.len())
+    for arg in extra { args.push(arg.clone()) }
+    .Ok(move args)
+}
+
+// Stat includes mtime, size and file identity. A missing file has a distinct
+// state, so both deletion and a later recreation count as edits.
+priv fn watched_state(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try std.sys.Fs.stat(path)
+}
+
+pub fn wait_for_edit(paths: Vec<str>) needs { std.sys.Fs, std.sys.Clock } {
+    if paths.is_empty() { return }
+    let before: Vec<Option<std.sys.Stat>> = []
+    for path in paths { before.push(watched_state(path)) }
+    loop {
+        std.sys.Clock.sleep(std.time.millis(150))
+        for i in 0..paths.len() {
+            if watched_state(paths[i]) != before[i] { return }
+        }
+    }
+}

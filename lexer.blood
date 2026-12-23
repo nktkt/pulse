@@ -1,0 +1,226 @@
+namespace pulse
+
+priv struct Token {
+    tag: str
+    text: str
+    line: u64
+}
+
+priv struct Syntax {
+    line: u64
+    message: str
+}
+
+priv fn byte_at(s: str, i: u64) -> u8 {
+    if i < s.len() { s.byte(i) } else { 0 }
+}
+
+priv fn name_start(b: u8) -> bool {
+    b == '_' || b == '$' || b >= 128 || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn hex_escape(s: str, mut i: u64, line: u64, count: u64) -> u32 fails { Syntax } {
+    let braced = count == 4 && byte_at(s, i) == '{'
+    if braced { i += 1 }
+    let start = i
+    let value: u32 = 0
+    while i < s.len() && i - start < (if braced { 6 } else { count }) {
+        let b = s.byte(i)
+        if !std.text.is_ascii_hexdigit(b) { break }
+        value = value * 16 + std.num.digit_value(b).to_u32()
+        i += 1
+    }
+    if braced && i > start && byte_at(s, i) == '}' { i += 1 }
+    else if braced || i - start != count { fail Syntax { line, message: "invalid hexadecimal escape" } }
+    value
+}
+
+priv fn read_quoted(s: str, mut i: u64, mut line: u64) -> Token fails { Syntax } {
+    let start = line
+    let tail = s.byte(i) == '}'
+    let quote = if tail { '`' } else { s.byte(i) }
+    i += 1
+    let out = ""
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == quote {
+            i += 1
+            return Token { tag: if tail { "tail" } else { "str" }, text: out, line: start }
+        }
+        if quote == '`' && b == '$' && byte_at(s, i + 1) == '{' {
+            i += 2
+            return Token { tag: if tail { "mid" } else { "head" }, text: out, line: start }
+        }
+        if b == '\n' {
+            if quote != '`' { break }
+            line += 1
+        }
+        if b != '\\' {
+            let ch = std.text.decode_char(s, i)
+            std.text.push_char(mut out, ch.c)
+            i += ch.len
+            continue
+        }
+        i += 1
+        if i >= s.len() { break }
+        let ch = std.text.decode_char(s, i)
+        let esc = s.byte(i)
+        i += ch.len
+        match esc {
+            'n' => out.push("\n")
+            't' => out.push("\t")
+            'r' => out.push("\r")
+            '0' => std.text.push_char(mut out, 0)
+            'b' => std.text.push_char(mut out, 8)
+            'f' => std.text.push_char(mut out, 12)
+            'v' => std.text.push_char(mut out, 11)
+            '\n' => line += 1
+            'u' | 'x' => {
+                let cp = hex_escape(s, mut i, line, if esc == 'u' { 4 } else { 2 })?
+                if cp >= 55296 && cp <= 56319 && byte_at(s, i) == '\\' && byte_at(s, i+1) == 'u' {
+                    i += 2
+                    let low = hex_escape(s, mut i, line, 4)?
+                    if low >= 56320 && low <= 57343 { cp = 65536 + (cp - 55296) * 1024 + (low - 56320) }
+                }
+                let .Some(c) = std.text.Char.check(cp) else { fail Syntax { line, message: "invalid Unicode escape" } }
+                std.text.push_char(mut out, c)
+            }
+            _ => std.text.push_char(mut out, ch.c)
+        }
+    }
+    fail Syntax { line: start, message: "unterminated string or template" }
+}
+
+priv fn number_digits(s: str, mut i: u64, line: u64, radix: u8) fails { Syntax } {
+    let start = i
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '_' {
+            if i == start || std.num.digit_value(byte_at(s, i + 1)) >= radix {
+                fail Syntax { line, message: "misplaced digit separator" }
+            }
+        } else if std.num.digit_value(b) >= radix { break }
+        i += 1
+    }
+}
+
+priv fn number_text(s: str, mut i: u64, line: u64) -> str fails { Syntax } {
+    let start = i
+    if s.byte(i) == '0' {
+        let radix: u8 = match byte_at(s, i+1) {
+            'x' | 'X' => 16
+            'b' | 'B' => 2
+            'o' | 'O' => 8
+            _ => 10
+        }
+        if radix != 10 {
+            i += 2
+            number_digits(s, mut i, line, radix)?
+            if i == start + 2 { fail Syntax { line, message: "expected digits" } }
+            let value: u64 = 0
+            for j in start+2..i {
+                if s.byte(j) == '_' { continue }
+                let d = std.num.digit_value(s.byte(j)).to_u64()
+                if value > (std.u64.MAX - d) / radix.to_u64() {
+                    fail Syntax { line, message: "numeric literal is too large" }
+                }
+                value = value * radix.to_u64() + d
+            }
+            return "$value"
+        }
+    }
+    number_digits(s, mut i, line, 10)?
+    if byte_at(s, i) == '.' {
+        i += 1
+        number_digits(s, mut i, line, 10)?
+    }
+    if byte_at(s, i) == 'e' || byte_at(s, i) == 'E' {
+        i += 1
+        if byte_at(s, i) == '+' || byte_at(s, i) == '-' { i += 1 }
+        if !std.text.is_ascii_digit(byte_at(s, i)) { fail Syntax { line, message: "expected exponent" } }
+        number_digits(s, mut i, line, 10)?
+    }
+    let text = s[start..i].clone().replace("_", "")
+    if text.starts_with(".") { return "0$text" }
+    if text.ends_with(".") { return "${text}0" }
+    text
+}
+
+priv fn js_tokens(s: str) -> Vec<Token> fails { Syntax } {
+    let tokens: Vec<Token> = []
+    let i: u64 = if byte_at(s, 0) == 239 && byte_at(s, 1) == 187 && byte_at(s, 2) == 191 { 3 } else { 0 }
+    let line: u64 = 1
+    scan_js(s, mut i, mut line, mut tokens, 0)?
+    tokens.push(Token { tag: "eof", text: "", line })
+    tokens
+}
+
+// A JSX expression calls back into the same lexer. The closing brace of the
+// outer expression belongs to JSX, while nested objects stay in JS mode.
+priv fn scan_js(s: str, mut i: u64, mut line: u64, mut tokens: Vec<Token>, jsx_depth: u64) fails { Syntax } {
+    let first = tokens.len()
+    let braces: u64 = 0
+    let templates: Vec<u64> = []
+    let operators: Vec<str> = [">>>=", ">>=", "<<=", "===", "!==", "**=", "??=", "&&=", "||=", ">>>", "...", "=>", "==", "!=", "<=", ">=", "++", "--", "**", "+=", "-=", "*=", "/=", "%=", "&&", "||", "??", "?.", "<<", ">>", "&=", "|=", "^="]
+    while i < s.len() {
+        let b = s.byte(i)
+        let n = byte_at(s, i+1)
+        let start = i
+        if b == '\n' { line += 1 }
+        if b <= 32 { i += 1; continue }
+        if (b == '/' && n == '/') || (i == 0 && b == '#' && n == '!') {
+            while i < s.len() && s.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if b == '/' && n == '*' {
+            i += 2
+            while i < s.len() && !(s.byte(i) == '*' && byte_at(s, i+1) == '/') {
+                if s.byte(i) == '\n' { line += 1 }
+                i += 1
+            }
+            if i == s.len() { fail Syntax { line, message: "unterminated comment" } }
+            i += 2
+            continue
+        }
+        if jsx_depth > 0 && b == '}' && braces == 0 && templates.is_empty() { return }
+        if b == '<' && jsx_start(s, i, tokens, first) {
+            jsx_element(s, mut i, mut line, mut tokens, jsx_depth+1)?
+            continue
+        }
+        let resume = b == '}' && !templates.is_empty() && templates[templates.len()-1] == braces
+        if b == '\'' || b == '"' || b == '`' || resume {
+            let token = read_quoted(s, mut i, mut line)?
+            if token.tag == "head" { templates.push(braces) }
+            if token.tag == "tail" { let _ = templates.pop() ?? 0 }
+            tokens.push(move token)
+            continue
+        }
+        let tag = "op"
+        if name_start(b) {
+            tag = "id"
+            i += 1
+            while name_start(byte_at(s, i)) || std.text.is_ascii_digit(byte_at(s, i)) { i += 1 }
+        } else if std.text.is_ascii_digit(b) || (b == '.' && std.text.is_ascii_digit(n)) {
+            let text = number_text(s, mut i, line)?
+            tokens.push(Token { tag: "num", text, line })
+            continue
+        } else {
+            if b == '{' { braces += 1 }
+            if b == '}' && braces > 0 { braces -= 1 }
+            i += 1
+            for op in operators {
+                if s[start..s.len()].starts_with(op) { i = start + op.len(); break }
+            }
+        }
+        let text = s[start..i].clone()
+        tokens.push(Token { tag, text, line })
+    }
+    if !templates.is_empty() { fail Syntax { line, message: "unterminated template interpolation" } }
+    if jsx_depth > 0 { fail Syntax { line, message: "unclosed JSX expression" } }
+}
+
+test "nested templates and escapes" {
+    let tokens = js_tokens(r#"`a${{x:`b${42}`}.x}c` "\u263a""#)?
+    assert tokens[0].tag == "head"
+    assert tokens[tokens.len()-2].text == "☺"
+}

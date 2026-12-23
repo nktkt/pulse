@@ -1,0 +1,95 @@
+namespace pulse
+
+priv fn dom_run(source: str) -> Val needs { std.sys.Stdio, std.sys.Env, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let vm = Machine {}
+    vm.initialize("example.ts",[])
+    let tree = match parse_js(source) {
+        .Ok(js) => js
+        .Err(message) => fail Fault { msg: message }
+    }
+    vm.eval(0,tree)?
+}
+
+test "DOM trees, text, attributes and selectors" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let html = dom_run(r##"
+          const el = document.createElement("section")
+          el.id = "card"
+          el.className = "old"
+          el.classList.remove("old")
+          el.classList.add("card", "active")
+          el.setAttribute("data-count", "1")
+          document.body.appendChild(el)
+          el.innerHTML = '<h2>Hello &amp; goodbye</h2><!-- comment --><br>'
+          const title = document.querySelector("#card h2")
+          assert.equal(title.textContent, "Hello & goodbye")
+          assert.equal(window.document, document)
+          assert.equal(title.parentNode, el)
+          assert.equal(document.body.querySelectorAll(".active[data-count]").length, 1)
+          assert.equal(el.childElementCount, 2)
+          assert.equal(title.closest("section"), el)
+          assert.equal(title.isConnected, true)
+          title.append(" <!")
+          document.body.innerHTML
+        "##)?
+        assert html == .Str(r##"<section id="card" class="card active" data-count="1"><h2>Hello &amp; goodbye &lt;!</h2><br></section>"##)
+    }
+}
+
+test "DOM events bubble and support cancellation, removal and once" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let text = dom_run(r##"
+          const log = []
+          const button = document.createElement("button")
+          button.id = "save"
+          document.body.append(button)
+          const record = e => log.push(e.target.id + ":" + e.currentTarget.tagName)
+          document.body.addEventListener("click",record)
+          button.addEventListener("click",record,{once:true})
+          button.click()
+          button.click()
+          document.body.removeEventListener("click",record)
+          button.click()
+          button.addEventListener('submit', e => e.preventDefault())
+          const event = new Event("submit",{cancelable:true, bubbles:true})
+          assert.equal(button.dispatchEvent(event),false)
+          assert.equal(event.defaultPrevented,true)
+          log.join("/")
+        "##)?
+        assert text == .Str("save:BUTTON/save:BODY/save:BODY")
+    }
+}
+
+test "DOM nodes can move without losing identity or creating cycles" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let value = dom_run(r##"
+          const a = document.createElement('article')
+          const b = document.createElement('aside')
+          const c = document.createTextNode('Hello')
+          a.append(c)
+          b.append(c)
+          assert.equal(a.childNodes.length, 0)
+          assert.equal(b.firstChild, c)
+          c.remove()
+          assert.equal(c.parentNode, null)
+          a.contains(c)
+        "##)?
+        assert value == .Bool(false)
+        assert (try dom_run("document.body.appendChild(document.body)")).is_err()
+    }
+}
+
+test "DOM props, serializer and reconciliation preserve native listener state" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let vm = Machine {}
+        vm.initialize("render.tsx",[])
+        let node = vm.dom_element("a")?
+        let obj = vm.from_json(std.json.Value.parse(r#"{"className":"link","href":"javascript:alert(1)","title":"A & B"}"#)?)
+        vm.dom_props(node,obj)?
+        let child = vm.dom_text("<welcome>")
+        vm.dom_append(node,child)?
+        assert vm.dom_html(node,true) == r#"<a class="link" title="A &amp; B">&lt;welcome&gt;</a>"#
+        vm.dom_reset(node)?
+        assert vm.dom_html(node,true) == "<a></a>"
+    }
+}

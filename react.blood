@@ -1,0 +1,205 @@
+namespace pulse
+
+pub struct ReactState {
+    roots: Vec<ReactRoot> = []
+    hooks: Vec<Hook> = []
+    active: u64 = 0
+    component: str = ""
+    cursor: u64 = 0
+    serial: u64 = 0
+    transition: bool = false
+    background: bool = false
+    prefix: str = ""
+}
+
+pub struct ReactRoot {
+    container: Val
+    tree: Val = .Null
+    closed: bool = false
+    busy: bool = false
+    dirty: bool = false
+    generation: u64 = 0
+    hydrate: bool = false
+    work: ReactWork = ReactWork {}
+    actions: Map<u64,u64> = Map.new()
+    waiting: Set<u64> = Set.new()
+    nodes: Map<str,Val> = Map.new()
+    refs: Vec<DomRef> = []
+    portals: Vec<Val> = []
+    slots: Map<str,u64> = Map.new()
+}
+
+pub struct DomRef {
+    target: Val
+    node: Val
+}
+
+pub fn Machine.react_ref(mut vm: Machine, value: Val) -> Val {
+    let obj = Cell {}
+    obj.fields.insert("current",value.clone())
+    vm.alloc(move obj)
+}
+
+priv fn Machine.clone_element(mut vm: Machine,args: Vec<Val>) -> Val fails { Fault } {
+    let original = argument(args,0)
+    let .Obj(i) = vm.get_prop(original,"props") else { fail Fault {msg:"Expected a React element"} }
+    let props = vm.heap[i].clone()
+    props.fields.insert("key",vm.get_prop(original,"key"))
+    if argument(args,1) is .Obj(j) {
+        for (k,v) in vm.heap[j].fields.entries() { props.fields.insert(k.clone(),v.clone()) }
+    }
+    let copy = args.clone()
+    copy[0] = vm.get_prop(original,"type")
+    if copy.len() == 1 { copy.push(.Undef) }
+    copy[1] = vm.alloc(move props)
+    vm.jsx(copy)?
+}
+
+priv fn Machine.collect_children(vm: Machine,value: Val,mut list: Vec<Val>,level:u64) fails { Fault } {
+    if level > 128 { fail Fault {msg:"Recursive children"} }
+    if value is .Obj(i) && vm.heap[i].tag == "array" {
+        for item in vm.heap[i].items { vm.collect_children(item,mut list,level+1)? }
+    } else if !(value is .Null | .Undef | .Bool(_)) { list.push(value.clone()) }
+}
+
+priv fn Machine.root_handle(mut vm: Machine, host: Val) -> Val fails { Fault } {
+    if !vm.dom_is_node(host) { fail Fault {msg:"createRoot expects a DOM container"} }
+    for root in vm.react.roots {
+        if root.container == host && !root.closed { fail Fault {msg:"Container already has a root"} }
+    }
+    let index = vm.react.roots.len()
+    vm.react.roots.push(ReactRoot {container:host.clone()})
+    let handle = Cell {tag:"reactRoot", items:[.Num(index.to_f64())]}
+    handle.fields.insert("render",.Native("ReactClient.render"))
+    handle.fields.insert("unmount",.Native("ReactClient.unmount"))
+    vm.alloc(move handle)
+}
+
+pub fn Machine.react_api(mut vm: Machine, name:str, receiver:Val, args:Vec<Val>) -> Val
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let a = argument(args,0)
+    let b = argument(args,1)
+    match name {
+        "React.createElement" => vm.jsx(args)?
+        "React.cloneElement" => vm.clone_element(args)?
+        "JSXRuntime.jsx" | "JSXRuntime.jsxs" | "JSXRuntime.jsxDEV" => {
+            let element = vm.jsx([move a,move b])?
+            let key = argument(args,2)
+            if !(key is .Undef) { vm.set_prop(element,"key",.Str(vm.display(key)))? }
+            element
+        }
+        "React.isValidElement" => .Bool(a is .Obj(i) && vm.heap[i].tag == "jsx")
+        "React.createRef" => vm.react_ref(.Null)
+        "React.createContext" => {
+            let obj = Cell {tag:"context"}
+            obj.fields.insert("current",move a)
+            let context = vm.alloc(move obj)
+            vm.set_prop(context,"Provider",context.clone())?
+            let consumer = vm.alloc(Cell {tag:"consumer",items:[context.clone()]})
+            vm.set_prop(context,"Consumer",move consumer)?
+            context
+        }
+        "React.memo" => a
+        "React.forwardRef" => vm.alloc(Cell {tag:"forward",items:[move a]})
+        "React.startTransition" => vm.react_transition(a,.None)?
+        "ReactDOM.flushSync" | "React.act" => {
+            let was = vm.react.transition
+            vm.react.transition = false
+            defer { vm.react.transition = was }
+            let result = vm.call(a,.Undef,[])?
+            if name == "React.act" {
+                if result is .Obj(p) && vm.heap[p].tag == "promise" {
+                    return vm.promise_api("promise.then",result,[.Native("React.finishAct")])?
+                }
+                vm.react_flush()?
+            }
+            result
+        }
+        "React.finishAct" => { vm.react_flush()?; a }
+        _ if name.starts_with("React.done#") => {
+            let id = std.num.parse_u64(name[11..]) ?? fail Fault {msg:"Bad action handle"}
+            vm.finish_action(id)?
+            .Undef
+        }
+        _ if name.starts_with("React.retry#") => {
+            let marker = name[12..].clone()
+            let parts = marker.split(":")
+            if parts.len() != 2 { fail Fault {msg:"Bad Suspense handle"} }
+            let root = std.num.parse_u64(parts[0]) ?? fail Fault {msg:"Bad Suspense root"}
+            let promise = std.num.parse_u64(parts[1]) ?? fail Fault {msg:"Bad Suspense resource"}
+            vm.retry_boundary(root,promise)?
+            .Undef
+        }
+        "React.work" => {
+            if a is .Num(n) && n >= 0.0 && n < vm.react.roots.len().to_f64() {
+                vm.react_work(n.to_u64())?
+            }
+            .Undef
+        }
+        _ if name.starts_with("React.transition#") => {
+            let id = std.num.parse_u64(name[17..]) ?? fail Fault {msg:"Bad transition handle"}
+            vm.react_transition(a,.Some(id))?
+        }
+        "React.Children.only" => {
+            if !(a is .Obj(i) && vm.heap[i].tag == "jsx") { fail Fault {msg:"Expected one React element"} }
+            a
+        }
+        _ if name.starts_with("React.Children.") => {
+            let list: Vec<Val> = []
+            vm.collect_children(a,mut list,0)?
+            if name == "React.Children.count" { return .Num(list.len().to_f64()) }
+            let all = vm.array(move list)
+            if name == "React.Children.toArray" { return all }
+            if name == "React.Children.forEach" { return vm.array_op("Array.forEach",all,[move b])? }
+            if name == "React.Children.map" { return vm.array_op("Array.map",all,[move b])? }
+            fail Fault {msg:"Unsupported React API $name"}
+        }
+        "ReactServer.renderToString" | "ReactServer.renderToStaticMarkup" => {
+            let mode = if name == "ReactServer.renderToString" { "string" } else { "static" }
+            let prefix = match vm.get_prop(b,"identifierPrefix") { .Str(s) => s, _ => "" }
+            .Str(vm.server_markup(a,mode,prefix)?)
+        }
+        "ReactClient.createRoot" | "ReactDOM.createRoot" => vm.root_handle(a)?
+        "ReactClient.hydrateRoot" | "ReactDOM.hydrateRoot" => {
+            let handle = vm.root_handle(a)?
+            let id = vm.react.roots.len()-1
+            vm.react.roots[id].hydrate = true
+            vm.react.roots[id].tree = move b
+            vm.update_root(id)?
+            handle
+        }
+        "ReactDOM.render" | "ReactDOM.unmountComponentAtNode" => {
+            let unmount = name == "ReactDOM.unmountComponentAtNode"
+            let host = if unmount { a.clone() } else { b }
+            let id = vm.react.roots.len()
+            for i in 0..id {
+                if vm.react.roots[i].container == host && !vm.react.roots[i].closed { id = i; break }
+            }
+            if id == vm.react.roots.len() {
+                if unmount { return .Bool(false) }
+                let _ = vm.root_handle(host)?
+            }
+            vm.render_root(id,a,unmount)?
+            if unmount { .Bool(true) } else { .Null }
+        }
+        "ReactDOM.createPortal" => {
+            if !vm.dom_is_node(b) { fail Fault {msg:"Expected portal container"} }
+            vm.alloc(Cell {tag:"portal",items:[move a,move b]})
+        }
+        "ReactClient.render" | "ReactClient.unmount" => {
+            let .Obj(i) = receiver else { fail Fault {msg:"Expected a root"} }
+            if vm.heap[i].tag != "reactRoot" { fail Fault {msg:"Expected a root"} }
+            let id = vm.heap[i].items[0].number().to_u64()
+            if vm.react.roots[id].closed { fail Fault {msg:"Cannot update an unmounted root"} }
+            vm.render_root(id,a,name == "ReactClient.unmount")?
+            .Undef
+        }
+        _ if name.starts_with("React.use") => vm.hook(name,args)?
+        _ if name.starts_with("React.set#") => {
+            let id = std.num.parse_u64(name[10..]) ?? fail Fault {msg:"Bad state handle"}
+            vm.apply_state(id,a)?
+            .Undef
+        }
+        _ => fail Fault {msg:"Unsupported React API $name"}
+    }
+}

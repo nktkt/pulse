@@ -1,0 +1,201 @@
+namespace pulse
+
+// Only the public npm origin is contacted. No credentials, redirects or
+// lifecycle scripts. A test can swap the network service for memory fixtures.
+pub const NPM_ORIGIN: str = "https://registry.npmjs.org/"
+pub const REGISTRY_LIMIT: u64 = 256
+
+pub service Registry {
+    fn get(url: str, metadata: bool) -> Vec<u8> fails { PackageError }
+}
+
+pub layer Registry.Public: Registry needs { http.Client } {
+    fn get(url: str, metadata: bool) -> Vec<u8> fails { PackageError } {
+        if !valid_origin(url) { fail pkg_error("Refusing an unexpected npm URL") }
+        let accept = if metadata { "application/vnd.npm.install-v1+json" } else { "application/octet-stream" }
+        let limit: u64 = if metadata { 33554432 } else { 67108864 }
+        let req = http.ClientRequest.get(url).with_max_response_bytes(limit)
+            .with_header("Accept",accept) ?? fail pkg_error("Invalid registry request")
+        let result = http.Client.execute(req) catch {
+            e => fail pkg_error("npm GET $url failed: $e")
+        }
+        if result.status != 200 { fail pkg_error("npm GET $url returned HTTP ${result.status}") }
+        result.body
+    }
+}
+
+pub layer Registry.Offline: Registry {
+    fn get(url: str, metadata: bool) -> Vec<u8> fails { PackageError } {
+        fail pkg_error("Unexpected network access: $url")
+    }
+}
+
+priv fn valid_origin(url: str) -> bool {
+    if !url.starts_with(NPM_ORIGIN) || url.len() > 2048 || url.contains("..") { return false }
+    for i in NPM_ORIGIN.len()..url.len() {
+        let c = url.byte(i)
+        if !std.text.is_ascii_alnum(c) && !(c is '-' | '.' | '_' | '/' | '@' | '%' | '+' | '~') { return false }
+    }
+    true
+}
+
+@derive(std.Json, Eq)
+pub struct NpmPackage {
+    name: str
+    version: str
+    tarball: str
+    integrity: str
+    dependencies: Map<str,str> = Map.new()
+}
+
+pub fn registry_id(name: str, version: str) -> str { "$name@$version" }
+
+pub fn registry_spec(item: str) -> (str,str) fails { PackageError } {
+    let start: u64 = if item.starts_with("@") { 1 } else { 0 }
+    let index = item.find_from("@",start) ?? item.len()
+    let name = item[..index].clone()
+    let selector = if index < item.len() { item[index+1..].trim() } else { "latest" }
+    if !pkg_name(name) || selector.is_empty() || selector.len() > 256 || selector.contains("/") || selector.contains(":") {
+        fail pkg_error("Invalid registry package '$item'")
+    }
+    (move name,move selector)
+}
+
+// Blood's semver library uses Cargo-style comparators. Normalize npm's bare
+// versions to exact/partial matches and split whitespace intersections and ||.
+priv fn normalized_req(text: str) -> str {
+    let parts: Vec<str> = []
+    let pending = ""
+    let words = text.replace(","," ").replace("\t"," ").split(" ")
+    for word in words {
+        if word.is_empty() { continue }
+        if word is ">" | ">=" | "<" | "<=" | "~" | "^" | "=" { pending = word.clone(); continue }
+        let item = if word.starts_with("v") && word.len() > 1 && std.text.is_ascii_digit(word.byte(1)) {
+            word[1..].clone()
+        } else { word.clone() }
+        if pending.is_empty() && std.text.is_ascii_digit(item.byte(0)) && !item.contains(".*") && !item.contains(".x") && !item.contains(".X") {
+            pending = "="
+        }
+        parts.push("$pending$item")
+        pending = ""
+    }
+    std.text.join(parts,", ")
+}
+
+priv fn matches_version(candidate: semver.Version, selector: str) -> bool {
+    if selector.is_empty() { return candidate.pre.is_empty() }
+    for part in selector.split("||") {
+        let range = if (try part.split_once(" - ")) is .Ok(pair) {
+            ">=${pair.before.trim()}, <=${pair.after.trim()}"
+        } else { normalized_req(part) }
+        if (try semver.VersionReq.parse(range)) is .Ok(req) {
+            if req.matches(candidate) { return true }
+        }
+    }
+    false
+}
+
+priv fn pick_version(meta: std.json.Value, versions: std.json.Value, selector: str) -> str fails { PackageError } {
+    if meta.get_view("dist-tags") is .Some(tags) {
+        if tags.get_view(selector) is .Some(tag) {
+            if tag.as_str() is .Some(ver) { return ver }
+        }
+    }
+    if versions.get_view(selector) is .Some(_) { return selector.clone() }
+    let best: Option<semver.Version> = .None
+    let .Object { keys, .. } = versions else { fail pkg_error("No versions in registry metadata") }
+    for i in 0..keys.len() {
+        let .Ok(v) = try semver.Version.parse(keys.get(i)) else { continue }
+        if !matches_version(v,selector) { continue }
+        if best is .Some(prev) { if v.cmp_precedence(prev) != .Greater { continue } }
+        best = .Some(move v)
+    }
+    let .Some(version) = best else { fail pkg_error("No version matches '$selector'") }
+    version.to_str()
+}
+
+priv fn field_string(obj: std.json.Value, key: str) -> str fails { PackageError } {
+    let .Some(v) = obj.get_view(key) else { fail pkg_error("Missing npm metadata field '$key'") }
+    v.as_str() ?? fail pkg_error("Invalid npm metadata field '$key'")
+}
+
+pub fn validate_artifact(id: str, pkg: NpmPackage) fails { PackageError } {
+    if !pkg_name(pkg.name) || (try semver.Version.parse(pkg.version)) is .Err || id != registry_id(pkg.name,pkg.version) {
+        fail pkg_error("Invalid npm package identity $id")
+    }
+    if !valid_origin(pkg.tarball) || !pkg.tarball.ends_with(".tgz") || pkg.integrity.is_empty() || pkg.integrity.len() > 512 {
+        fail pkg_error("Invalid tarball metadata for $id")
+    }
+    for (name,version) in pkg.dependencies.entries() {
+        if !pkg_name(name) || (try semver.Version.parse(version)) is .Err { fail pkg_error("Bad dependency of $id") }
+    }
+}
+
+priv fn fetch_version(name: str, selector: str) -> NpmPackage needs { Registry } fails { PackageError } {
+    let spec = name.replace("/","%2f")
+    let raw = Registry.get("$NPM_ORIGIN$spec",true)?
+    let meta = std.json.Value.parse_bytes(raw) ?? fail pkg_error("Invalid response for $name")
+    if field_string(meta,"name")? != name { fail pkg_error("Registry name mismatch for $name") }
+    let .Some(versions) = meta.get_view("versions") else { fail pkg_error("Missing versions for $name") }
+    let version = pick_version(meta,versions,selector) catch { e => fail pkg_error("$name: ${e.reason}") }
+    let .Some(entry) = versions.get_view(version) else { fail pkg_error("Missing release $name@$version") }
+    let .Some(dist) = entry.get_view("dist") else { fail pkg_error("No tarball for $name@$version") }
+    if field_string(entry,"name")? != name || field_string(entry,"version")? != version {
+        fail pkg_error("Incorrect metadata for $name@$version")
+    }
+    let pkg = NpmPackage { name: name.clone(), version, tarball: field_string(dist,"tarball")?, integrity: field_string(dist,"integrity")? }
+    if entry.get_view("dependencies") is .Some(d) {
+        pkg.dependencies = std.json.decode<Map<str,str>>(d.encode()) ?? fail pkg_error("Invalid dependencies for $name")
+    }
+    if entry.get_view("optionalDependencies") is .Some(optional) {
+        let opt = std.json.decode<Map<str,str>>(optional.encode()) ?? fail pkg_error("Invalid optional dependencies")
+        for key in opt.keys_view() { let _ = pkg.dependencies.remove(key) }
+    }
+    pkg
+}
+
+pub struct Resolver {
+    artifacts: Map<str,NpmPackage> = Map.new()
+    requests: Map<str,str> = Map.new()
+    offline: bool = false
+    frozen: bool = false
+}
+
+// Reuse the entire locked subtree when a direct requirement is unchanged.
+pub fn Resolver.restore(mut r: Resolver, id: str, old: Map<str,NpmPackage>) fails { PackageError } {
+    if r.artifacts.contains(id) { return }
+    let .Some(pkg) = old.get_view(id) else { fail pkg_error("Incomplete lockfile at $id") }
+    validate_artifact(id,pkg)?
+    if r.artifacts.len() >= REGISTRY_LIMIT { fail pkg_error("Dependency graph exceeds $REGISTRY_LIMIT packages") }
+    r.artifacts.insert(id.clone(),pkg.to_owned())
+    for (name,ver) in pkg.dependencies.entries() {
+        r.restore(registry_id(name,ver),old)?
+    }
+}
+
+pub fn Resolver.resolve(mut r: Resolver, name: str, selector: str) -> str needs { Registry } fails { PackageError } {
+    let request = registry_id(name,selector)
+    if !pkg_name(name) || selector.len() > 256 || selector.contains("/") || selector.contains(":") {
+        fail pkg_error("Unsupported registry dependency '$request'")
+    }
+    if r.requests.lookup(request) is .Some(v) { return v }
+    if r.artifacts.contains(request) { return selector.clone() }
+    if r.offline || r.frozen { fail pkg_error("Missing or stale pulse.lock entry for $request") }
+    if r.artifacts.len() >= REGISTRY_LIMIT { fail pkg_error("Dependency graph exceeds $REGISTRY_LIMIT packages") }
+    let pkg = fetch_version(name,selector)?
+    let id = registry_id(name,pkg.version)
+    r.requests.insert(move request,pkg.version.clone())
+    if r.artifacts.contains(id) { return pkg.version }
+    let deps = std.mem.take(mut pkg.dependencies)
+    validate_artifact(id,pkg)?
+    r.artifacts.insert(id.clone(),pkg.clone())
+    let keys = deps.keys()
+    keys.sort()
+    for key in keys {
+        let version = r.resolve(key,deps.lookup(key) ?? "*")?
+        pkg.dependencies.insert(key.clone(),move version)
+    }
+    let chosen = pkg.version.clone()
+    r.artifacts.insert(move id,move pkg)
+    chosen
+}

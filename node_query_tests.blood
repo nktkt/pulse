@@ -1,0 +1,45 @@
+namespace pulse
+
+test "node querystring round trips duplicate values, marks and Unicode" {
+    provide { Fixture } {
+        let src = """
+            import qs from 'node:querystring'
+            const p = qs.parse('q=a+b&q=%E4%BA%AC%E9%83%BD&flag&n=0')
+            console.log(p.q.join('|'), qs.stringify(p))
+            console.log(qs.encode({x:[true,42],y:null},';',':'))
+            console.log(qs.escape("!*'()~ "), qs.unescape("%2B+%zz"))
+            console.log(qs.decode('a:1;b:2',';',':',{maxKeys:1}).b)
+            """
+        assert dispatch(["-e",src],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "a b|京都 q=a%20b&q=%E4%BA%AC%E9%83%BD&flag=&n=0\nx:true;x:42;y:\n!*'()~%20 ++%zz\nundefined\n"
+    }
+}
+
+test "node StringDecoder reassembles split UTF-8 and base64 chunks" {
+    provide { Fixture } {
+        let src = """
+            import { StringDecoder } from 'node:string_decoder'
+            const decoder = new StringDecoder('utf-8')
+            const first = decoder.write(Buffer.from('61f09f','hex'))
+            const last = decoder.end(Buffer.from('8c8d62','hex'))
+            console.log(first,last,decoder.encoding)
+            const b = new StringDecoder('base64')
+            console.log(b.write(Buffer.from('a')) + b.end(Buffer.from('bc')))
+            console.log(decoder.end(Buffer.from('e4','hex')))
+            """
+        assert dispatch(["-e",src],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "a 🌍b utf8\nYWJj\n�\n"
+    }
+}
+
+test "querystring accepts custom encoders and decoders" {
+    provide { Fixture } {
+        let code = """
+            const qs = require('querystring')
+            const s = qs.stringify({a:'hi'},'&','=',{encodeURIComponent:x=>x.toUpperCase()})
+            console.log(s, qs.parse(s,'&','=',{decodeURIComponent:x=>x.toLowerCase()}).a)
+            """
+        assert dispatch(["-e",code],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "A=HI hi\n"
+    }
+}

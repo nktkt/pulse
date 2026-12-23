@@ -1,0 +1,178 @@
+namespace pulse
+
+pub struct PageRequest {
+    file:str = ""
+    output:str = ""
+    width:u64 = 1024
+    height:u64 = 720
+    css:str = ""
+    scripts:bool = false
+    clicks:Vec<str> = []
+}
+
+priv fn parse_page_request(args:Vec<str>) -> PageRequest fails { Fault } {
+    let opts = PageRequest {}
+    let i:u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--scripts" { opts.scripts = true; continue }
+        if !arg.starts_with("-") || arg == "-" {
+            if !opts.file.is_empty() { fail Fault {msg:"Expected one input file"} }
+            opts.file = arg.clone()
+            continue
+        }
+        let value = args.get_cloned(i) ?? fail Fault {msg:"Missing value for $arg"}
+        i += 1
+        match arg {
+            "-o" | "--outfile" => opts.output = move value
+            "--width" => opts.width = std.num.parse_u64(value) ?? 0
+            "--height" => opts.height = std.num.parse_u64(value) ?? 0
+            "--click" => opts.clicks.push(move value)
+            "--css" => opts.css = move value
+            _ => fail Fault {msg:"Unknown render option: $arg"}
+        }
+    }
+    if opts.file.is_empty() { fail Fault {msg:"Usage: pulse render <file.html|file.tsx> [-o output.png]"} }
+    if opts.output.is_empty() { opts.output = "page.png" }
+    if !std.text.ascii_lower_str(opts.output).ends_with(".png") { fail Fault {msg:"Expected a .png output path"} }
+    if opts.width < 1 || opts.width>4096 || opts.height < 1 || opts.height>4096 {
+        fail Fault {msg:"Viewport dimensions must be 1..4096"}
+    }
+    opts
+}
+
+priv fn Machine.page_script(mut vm:Machine,source:str,path:str)
+    needs {std.sys.Fs,std.sys.Stdio,std.tasks.Tasks,std.sys.Clock} fails {Fault} {
+    let program = match load_program(path,source,false) {
+        .Ok(p) => p
+        .Err(msg) => fail Fault {msg}
+    }
+    let tree = match parse_js(program.code) {
+        .Ok(value) => value
+        .Err(msg) => fail Fault {msg}
+    }
+    let _ = vm.eval(0,tree)?
+}
+
+pub fn Machine.page_html(mut vm:Machine,source:str,opts:PageRequest)
+    needs {std.sys.Fs,std.sys.Stdio,std.tasks.Tasks,std.sys.Clock} fails {Fault} {
+    let html = source.trim()
+    let lower = std.text.ascii_lower_str(html)
+    if lower.starts_with("<!doctype") { html = html[(html.find(">") ?? fail Fault {msg:"Unclosed doctype"})+1..].trim() }
+    let clean = html.clone()
+    let doc = vm.dom.document.clone()
+    let markup = std.text.ascii_lower_str(clean)
+    if markup.contains("<html") || markup.contains("<body") {
+        vm.dom_clear(doc)?
+        let page = if markup.contains("<html") { clean } else { "<html>$clean</html>" }
+        vm.dom_markup(doc,page)?
+        for (tag,key) in [("html","documentElement"),("head","head"),("body","body")] {
+            let nodes:Vec<Val> = []
+            dom_search(vm,node_id(vm,doc)?,tag,mut nodes,0)
+            if nodes.is_empty() {
+                let parent = vm.get_prop(doc,"documentElement")
+                let element = vm.dom_element(tag)?
+                vm.dom_append(parent,element)?
+                nodes.push(move element)
+            }
+            vm.set_prop(doc,key,nodes[0].clone())?
+        }
+    } else {
+        let body = vm.get_prop(doc,"body")
+        vm.dom_markup(body,clean)?
+    }
+    // Link order is preserved when combining style elements and local files.
+    let links:Vec<Val> = []
+    dom_search(vm,node_id(vm,doc)?,"link,title",mut links,0)
+    let remaining:u64 = 4194304
+    for element in links {
+        let id = node_id(vm,element)?
+        if vm.dom.nodes[id].tag == "title" {
+            let title = vm.get_prop(element,"textContent")
+            vm.set_prop(doc,"title",move title)?
+            continue
+        }
+        if vm.dom.nodes[id].attrs.lookup("rel") != .Some(.Str("stylesheet")) { continue }
+        let .Some(.Str(href)) = vm.dom.nodes[id].attrs.lookup("href") else { continue }
+        let base = std.sys.Fs.resolve(std.path.parent(opts.file) ?? ".") ?? std.sys.Fs.resolve(".") ?? continue
+        let path = local_asset(base,href) ?? continue
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,remaining) ?? continue
+        remaining -= bytes.len()
+        let sheet = std.text.from_utf8_slice(bytes) ?? continue
+        vm.dom.sheets.insert(id,move sheet)
+    }
+    if opts.scripts {
+        vm.set_prop(doc,"readyState",.Str("loading"))?
+        let scripts:Vec<Val> = []
+        dom_search(vm,node_id(vm,doc)?,"script",mut scripts,0)
+        for script in scripts {
+            let id = node_id(vm,script)?
+            let attrs = vm.dom.nodes[id].attrs
+            let kind = std.text.ascii_lower_str(vm.display(attrs.lookup("type") ?? .Str("")).trim())
+            if !(kind is "" | "module" | "text/javascript" | "application/javascript" | "text/jsx" | "text/tsx") { continue }
+            if attrs.contains("src") { fail Fault {msg:"External scripts are not loaded. Use a local inline module."} }
+            let code = vm.display(vm.get_prop(script,"textContent"))
+            vm.page_script(code,opts.file)?
+        }
+        vm.set_prop(doc,"readyState",.Str("interactive"))?
+        let ready = vm.dom_api("DOM.Event",.Undef,[.Str("DOMContentLoaded")])?
+        let _ = vm.dom_api("DOM.dispatchEvent",doc,[move ready])?
+        vm.set_prop(doc,"readyState",.Str("complete"))?
+        let window = vm.dom.window.clone()
+        let loaded = vm.dom_api("DOM.Event",.Undef,[.Str("load")])?
+        let _ = vm.dom_api("DOM.dispatchEvent",window,[move loaded])?
+        vm.drain_jobs()?
+    }
+}
+
+pub fn Machine.page_click(mut vm:Machine,selector:str,fonts:Fonts)
+    needs {std.sys.Fs,std.sys.Stdio,std.tasks.Tasks,std.sys.Clock} fails {Fault} {
+    let doc = vm.dom.document.clone()
+    let point:Vec<Val> = []
+    let target = if (try selector.split_once(",")) is .Ok(pair) && (try std.num.parse_f64(pair.before.trim())) is .Ok(_) {
+        let x = css_number(pair.before,-1.0)
+        let y = css_number(pair.after,-1.0)
+        point = [.Num(x),.Num(y)]
+        let l = browser_layout(vm,fonts,vm.dom.vw,vm.dom.vh,vm.dom.external_css)?
+        l.hit(vm,x,y)
+    } else { vm.dom_api("DOM.querySelector",doc,[.Str(selector.clone())])? }
+    if target is .Null | .Undef { fail Fault {msg:"No click target at '$selector'"} }
+    let _ = vm.dom_api("DOM.click",target,point)?
+    vm.drain_jobs()?
+}
+
+priv fn render_page(args:Vec<str>) -> str needs {std.sys.Fs,std.sys.Env, std.tasks.Tasks,std.sys.Stdio,std.sys.Clock}
+    fails {Fault,std.sys.IoError} {
+    let opts = parse_page_request(args)?
+    let vm = Machine {started:std.sys.Clock.now()}
+    vm.initialize(opts.file,[])
+    vm.dom.vw = opts.width.to_f64()
+    vm.dom.vh = opts.height.to_f64()
+    if !opts.css.is_empty() { vm.dom.external_css = std.sys.Fs.read_text(opts.css) ?? fail Fault {msg:"Cannot read stylesheet ${opts.css}"} }
+    let source = match input_text(opts.file) {
+        .Ok(s) => s
+        .Err(msg) => fail Fault {msg}
+    }
+    if source.len() > 4194304 { fail Fault {msg:"Page exceeds 4 MiB"} }
+    let name = std.text.ascii_lower_str(opts.file)
+    if name.ends_with(".html") || name.ends_with(".htm") || name == "-" { vm.page_html(source,opts)? }
+    else { vm.page_script(source,opts.file)?; vm.drain_jobs()? }
+    let fonts = system_fonts()
+    if fonts.regular.data.is_empty() && fonts.wide.data.is_empty() { fail Fault {msg:"No supported local TrueType font"} }
+    for selector in opts.clicks { vm.page_click(selector,fonts)? }
+    let l = browser_layout(vm,fonts,vm.dom.vw,vm.dom.vh,vm.dom.external_css)?
+    let base = std.sys.Fs.resolve(std.path.parent(opts.file) ?? ".") ?? std.sys.Fs.resolve(".")?
+    let bytes = browser_png(vm,fonts,l,opts.width,opts.height,base)?
+    let dir = std.path.parent(opts.output) ?? "."
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.Fs.write_atomic(opts.output,bytes)?
+    "Rendered ${opts.output} (${opts.width}×${opts.height}, ${l.boxes.len()} paint items)"
+}
+
+pub fn run_render(args:Vec<str>) -> u8 needs {std.sys.Fs,std.sys.Env, std.tasks.Tasks,std.sys.Stdio,std.sys.Clock} {
+    try { print_line(render_page(args)?) } catch {
+        Fault {msg,..} => problem("render: $msg")
+        std.sys.IoError {kind,path} => problem("$path: ${kind.message()}")
+    }
+}

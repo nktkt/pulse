@@ -1,0 +1,45 @@
+namespace pulse
+
+test "test filename conventions cover module and JSX extensions" {
+    for name in ["a.test.js", "a_test.ts", "a.spec.mts", "a_spec.cts",
+                 "test.jsx", "spec.tsx", "拡張.test.mjs", "spec.cjs"] {
+        assert test_source(name, false)
+    }
+    for name in ["contest.ts", "foo.test.ts.map", "test.json", "test.d.ts", "plain.js"] {
+        assert !test_source(name, false)
+    }
+    assert !test_source("types.d.mts", true)
+    assert !test_source("types.d.cts", true)
+    assert !test_source("types.d.ts", true)
+    assert test_source("custom.ts", true)
+}
+
+test "test discovery sorts, skips generated content, and never follows cycles" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("src/deep")?
+        std.sys.write_text("src/deep/other.ts", "")?
+        std.sys.write_text("src/deep/日本語.spec.ts", "")?
+        std.sys.write_text("-dash.test.js", "")?
+        std.sys.Fs.symlink("..", "src/deep/loop")?
+        std.sys.Fs.symlink("-dash.test.js", "alias.test.js")?
+        for dir in ["node_modules", ".git", "dist", "build", "coverage", ".blood"] {
+            std.sys.Fs.make_dir_all("src/$dir")?
+            std.sys.write_text("src/$dir/test.js", "")?
+        }
+        let expected: Vec<str> = ["./-dash.test.js", "./src/deep/日本語.spec.ts"]
+        assert discover_tests([]) == .Ok(expected.clone())
+        assert discover_tests(["./src", ".", "src/deep", "-dash.test.js"]) == .Ok(move expected)
+        assert discover_tests(["src/deep/other.ts"]) == .Ok(["./src/deep/other.ts"])
+    }
+}
+
+test "empty scan differs from a missing or invalid test path" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("types.d.ts", "")?
+        std.sys.write_text("config.json", "")?
+        assert discover_tests([]) == .Ok([])
+        assert discover_tests(["types.d.ts"]).is_err()
+        assert discover_tests(["config.json"]).is_err()
+        assert discover_tests(["missing.ts"]).is_err()
+    }
+}

@@ -1,0 +1,76 @@
+namespace pulse
+
+test "process, events, timer promises and repeating timers are provided without a shell" {
+    provide { Fixture } {
+        let src = """
+            import process from 'node:process'
+            import {setTimeout as delay} from 'timers/promises'
+            import {EventEmitter} from 'node:events'
+            import {Buffer as Buf} from 'node:buffer'
+            import os from 'os'
+            const bus = new EventEmitter()
+            bus.once('data', b => process.stdout.write(b))
+            Promise.resolve().then(() => console.log("promise"))
+            process.nextTick(console.log,"tick")
+            bus.emit('data',Buf.from('first '))
+            console.log(process.platform===os.platform(), process.arch===os.arch(),global.Buffer===Buf)
+            let i = 0
+            const handle = setInterval(() => {
+              if (++i === 2) { clearInterval(handle); console.log("interval") }
+            },1)
+            const cancelled = setImmediate(console.log,"cancelled")
+            clearImmediate(cancelled)
+            console.log(await delay(10,"last"))
+            """
+        assert dispatch(["-e",src],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "first true true true\ntick\npromise\ninterval\nlast\n"
+    }
+}
+
+test "Node HTTP accepts POST data and returns UTF-8 headers and bodies" {
+    provide { Fixture } {
+        let vm = Machine {}
+        vm.initialize("http.js",[])
+        let .Ok(tree) = parse_js("""
+            const http = Pulse.require("node:http")
+            http.createServer((req,res) => {
+              let value = ''
+              req.setEncoding('utf8')
+              req.on('data', chunk => value += chunk)
+              req.on('end', () => {
+                res.writeHead(201,{'X-Name':req.headers.name,'Content-Type':'text/html'})
+                res.write(req.method)
+                res.end(<b>{value}</b>)
+              })
+            }).listen(0)
+            """) else { assert false; return }
+        vm.execute(tree)?
+        let request = WebRequest {method:"POST",path:"/",body:"日本&"}
+        request.headers.insert("name","pulse")
+        let reply = vm.node_reply(request)?
+        assert reply.body == "POST<b>日本&amp;</b>"
+        assert reply.status == 201
+        assert reply.headers.get("content-type")? == "text/html"
+        assert reply.headers.get("x-name")? == "pulse"
+        assert !valid_header("x-bad","unexpected\r\nfield")
+    }
+}
+
+test "promisify isolates callbacks and propagates errors, perf_hooks uses monotonic milliseconds" {
+    provide { Fixture } {
+        let src = """
+            import {promisify} from 'node:util'
+            import {performance} from 'node:perf_hooks'
+            import {isBuiltin} from 'node:module'
+            const start = performance.now()
+            const time = process.hrtime()
+            const read = promisify(require('fs').readFile)
+            const work = promisify((n,cb) => setTimeout(cb,n,null,n))
+            console.log(await Promise.all([work(3),work(1)]))
+            console.log(isBuiltin('fs'),isBuiltin('react'),performance.now() >= start,process.hrtime(time).length)
+            try { await read('missing','utf8') } catch(e) { console.log(e.code) }
+            """
+        assert dispatch(["-e",src],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "[3,1]\ntrue false true 2\nENOENT\n"
+    }
+}

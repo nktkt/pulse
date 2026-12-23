@@ -1,0 +1,177 @@
+namespace pulse
+
+priv layer StreamFixture = {
+    std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Stdio.Capture,
+    std.sys.Net.Live, std.sys.SystemProcess, Registry.Offline
+}
+
+test "stream pipelines process transforms, flush and finish with ordered callbacks" {
+    provide {StreamFixture} {
+        let source = """
+            import { Readable, Transform, Writable } from 'node:stream'
+            import { pipeline } from 'node:stream/promises'
+            const parts = []
+            const uppercase = new Transform({
+              transform(chunk, encoding, cb) { cb(null, chunk.toString().toUpperCase()) },
+              flush(cb) { cb(null, '!') }
+            })
+            const sink = new Writable({
+              write(chunk, encoding, cb) { parts.push(chunk.toString()); cb() },
+              final(cb) { parts.push('final'); cb() }
+            })
+            sink.on('finish', () => parts.push('finish'))
+            await pipeline(Readable.from(['ab','cd']), uppercase, sink)
+            console.log(parts.join('/'), sink.writableFinished)
+            """
+        assert dispatch(["-e",source],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "AB/CD/!/final/finish true\n"
+    }
+}
+
+test "stream backpressure stops upstream until the writable callback drains" {
+    provide {StreamFixture} {
+        let source = """
+            const { Readable, Writable, pipeline } = require('stream')
+            const order = []
+            const input = Readable.from([1,2,3])
+            input.on('data', n => order.push('in'+n))
+            const output = new Writable({
+              objectMode: true, highWaterMark: 1,
+              write(n, enc, cb) { setTimeout(() => { order.push('out'+n); cb() }, 1) }
+            })
+            output.on('drain', () => order.push('drain'))
+            pipeline(input, output, error => console.log(error, order.join(',')))
+            """
+        assert dispatch(["-e",source],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "null in1,out1,drain,in2,out2,drain,in3,out3,drain\n"
+    }
+}
+
+test "stream high water mark and finished reflect pending and completed writes" {
+    provide {StreamFixture} {
+        let source = """
+            import { Writable } from 'node:stream'
+            import { finished } from 'stream/promises'
+            const out = new Writable({highWaterMark:2,write(c,e,done){setTimeout(done,1)}})
+            console.log(out.write('ok'), out.writableNeedDrain, out.writableLength)
+            out.once('drain',()=>out.end())
+            await finished(out)
+            console.log(out.writableFinished, out.closed)
+            """
+        assert dispatch(["-e",source],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "false true 2\ntrue true\n"
+    }
+}
+
+test "file streams respect inclusive end, byte counts, split UTF-8 and append" {
+    provide {StreamFixture} {
+        std.sys.write_text("input","0あ🍙AB9")?
+        std.sys.write_text("output","old:")?
+        let source = """
+            import { createReadStream, createWriteStream } from 'node:fs'
+            import { pipeline } from 'node:stream/promises'
+            const input = createReadStream('input',{start:1,end:9,highWaterMark:2,encoding:'utf8'})
+            const output = createWriteStream('output',{flags:'a',highWaterMark:1})
+            const chunks = []
+            input.on('data',text=>chunks.push(text))
+            await pipeline(input,output)
+            console.log(chunks.join('/'),input.bytesRead,output.bytesWritten)
+            """
+        assert dispatch(["-e",source],0) == 0
+        assert std.sys.Fs.read_text("output")? == "old:あ🍙AB"
+        assert std.sys.Stdio.Capture.stdout_text()? == "あ/🍙A/B 9 9\n"
+    }
+}
+
+test "stream errors reject pipelines and stop the other ends" {
+    provide {StreamFixture} {
+        let source = """
+            import { Readable, Writable } from 'stream'
+            import { pipeline } from 'stream/promises'
+            import { createReadStream } from 'fs'
+            const input = Readable.from(['a','b'])
+            const output = new Writable({write(c,e,cb){cb(new Error('sink failed'))}})
+            try { await pipeline(input,output) } catch (e) {
+              console.log(e.message,input.destroyed,output.destroyed)
+            }
+            try { await createReadStream('missing').toArray() }
+            catch (err) { console.log(err.message.includes('missing')) }
+            """
+        assert dispatch(["-e",source],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "sink failed true true\ntrue\n"
+    }
+}
+
+test "bundles preserve for await and arrow this in asynchronous readable callbacks" {
+    provide {StreamFixture} {
+        std.sys.write_text("async.ts","""
+            import { Readable, PassThrough } from 'node:stream'
+            let n = 0
+            const source = new Readable({
+              objectMode: true,
+              read() { setTimeout(() => this.push(n < 3 ? ++n : null),1) }
+            })
+            const sink = new PassThrough({ objectMode:true })
+            source.pipe(sink)
+            let total = 0
+            for await (const item of sink) { total += item }
+            console.log(total, sink.readableEnded)
+            """)?
+        assert dispatch(["build","async.ts","--minify"],0) == 0
+        assert dispatch(["dist/async.js"],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.ends_with("6 true\n")
+    }
+}
+
+test "duplex streams keep independent read and write sides" {
+    provide {StreamFixture} {
+        let source = """
+            import { Duplex } from 'node:stream'
+            import { finished } from 'node:stream/promises'
+            const stream = new Duplex({
+              read() { this.push('incoming'); this.push(null) },
+              write(data, enc, cb) { console.log('write',data.toString()); cb() }
+            })
+            stream.on('data', c => console.log('read', c.toString()))
+            stream.end('outgoing')
+            await finished(stream)
+            console.log(stream.closed)
+            """
+        assert dispatch(["-e",source],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "read incoming\nwrite outgoing\ntrue\n"
+    }
+}
+
+test "for await requests only one chunk and closes on an early break" {
+    provide {StreamFixture} {
+        let source = """
+            import { Readable } from 'node:stream'
+            let pulls = 0
+            const r = new Readable({
+              objectMode:true,
+              read() { this.push(++pulls) }
+            })
+            for await (const n of r) {
+              await Pulse.sleep(1)
+              console.log(n,pulls)
+              if (n == 3) break
+            }
+            console.log(pulls,r.destroyed)
+            """
+        assert dispatch(["-e",source],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "1 1\n2 2\n3 3\n3 true\n"
+    }
+}
+
+test "stream stdout piping streams buffers and keeps process output open" {
+    provide {StreamFixture} {
+        let source = """
+            import { Readable } from 'stream'
+            import { pipeline } from 'stream/promises'
+            await pipeline(Readable.from(['foo',Buffer.from('bar')]),process.stdout)
+            console.log('!')
+            """
+        assert dispatch(["-e",source],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "foobar!\n"
+    }
+}

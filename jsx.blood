@@ -1,0 +1,239 @@
+namespace pulse
+
+// JSX lowers directly to tokens in the surrounding JS lexer. This preserves
+// source lines and handles embedded JavaScript, including nested templates.
+priv fn jsx_start(s: str, i: u64, tokens: Vec<Token>, first: u64) -> bool {
+    let b = byte_at(s,i+1)
+    if b != '>' && !name_start(b) { return false }
+    if tokens.len() > first {
+        let prev = tokens[tokens.len()-1]
+        if prev.tag != "mid" && prev.tag != "head" {
+            match token_word(prev) {
+                "=" | "=>" | "(" | "[" | "{" | "," | ":" | "?" | "&&" | "||" | "??" |
+                "return" | "throw" | "default" | "await" | ";" => {}
+                _ => return false
+            }
+        }
+    }
+    // Preserve generic arrow functions such as <T>(x: T) => x.
+    if b != '>' {
+        let k = i+1
+        while k < s.len() && (name_start(s.byte(k)) || std.text.is_ascii_digit(s.byte(k))) { k += 1 }
+        while k < s.len() && s.byte(k) <= 32 { k += 1 }
+        if byte_at(s,k) == ',' || s[k..s.len()].starts_with("extends ") { return false }
+        if byte_at(s,k) == '>' {
+            k += 1
+            while k < s.len() && s.byte(k) <= 32 { k += 1 }
+            if byte_at(s,k) == '(' {
+                while k < s.len() && s.byte(k) != '<' && s.byte(k) != ';' {
+                    if s.byte(k) == '=' && byte_at(s,k+1) == '>' { return false }
+                    k += 1
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn jsx_space(s: str, mut i: u64, mut line: u64) {
+    while i < s.len() && s.byte(i) <= 32 {
+        if s.byte(i) == '\n' { line += 1 }
+        i += 1
+    }
+}
+
+priv fn jsx_name(s: str, mut i: u64, line: u64) -> str fails { Syntax } {
+    let start = i
+    if !name_start(byte_at(s,i)) { fail Syntax { line, message: "expected JSX name" } }
+    while i < s.len() {
+        let b = s.byte(i)
+        if !name_start(b) && !std.text.is_ascii_digit(b) && b != '-' && b != ':' && b != '.' { break }
+        i += 1
+    }
+    s[start..i].clone()
+}
+
+priv fn jsx_entity(name: str) -> str {
+    match name {
+        "amp" => "&"
+        "gt" => ">"
+        "lt" => "<"
+        "quot" => "\""
+        "apos" => "'"
+        "nbsp" => " "
+        _ => {
+            if name.starts_with("#") {
+                let hex = name.starts_with("#x") || name.starts_with("#X")
+                let start: u64 = if hex { 2 } else { 1 }
+                let base: u32 = if hex { 16 } else { 10 }
+                let n: u32 = 0
+                for i in start..name.len() {
+                    let d = std.num.digit_value(name.byte(i)).to_u32()
+                    if d >= base || n > 1114111 { return "&$name;" }
+                    n = n * base + d
+                }
+                if n > 0 && std.text.Char.check(n) is .Some(c) {
+                    let out = ""
+                    std.text.push_char(mut out,c)
+                    return out
+                }
+            }
+            "&$name;"
+        }
+    }
+}
+
+priv fn jsx_decode(raw: str) -> str {
+    if !raw.contains("&") { return raw.clone() }
+    let text = ""
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw.byte(i) == '&' {
+            let end = i+1
+            while end < raw.len() && end-i < 16 && raw.byte(end) != ';' && raw.byte(end) != '&' { end += 1 }
+            if byte_at(raw,end) == ';' {
+                text.push(jsx_entity(raw[i+1..end]))
+                i = end+1
+                continue
+            }
+        }
+        let ch = std.text.decode_char(raw,i)
+        std.text.push_char(mut text,ch.c)
+        i += ch.len
+    }
+    text
+}
+
+priv fn jsx_text(raw: str) -> str {
+    if !raw.contains("\n") { return jsx_decode(raw) }
+    let parts: Vec<str> = []
+    let lines = raw.split("\n")
+    for j in 0..lines.len() {
+        let row = lines[j]
+        let a: u64 = 0
+        let b = row.len()
+        if j > 0 { while a < b && row.byte(a) <= 32 { a += 1 } }
+        if j+1 < lines.len() { while b > a && row.byte(b-1) <= 32 { b -= 1 } }
+        if a < b { parts.push(row[a..b].clone()) }
+    }
+    jsx_decode(std.text.join(parts," "))
+}
+
+priv fn jsx_op(mut tokens: Vec<Token>, text: str, line: u64) {
+    tokens.push(Token { tag: "op", text: text.clone(), line })
+}
+
+priv fn jsx_expr(s: str, mut i: u64, mut line: u64, mut tokens: Vec<Token>, depth: u64, child: bool) fails { Syntax } {
+    i += 1
+    let start = tokens.len()
+    if child { jsx_op(mut tokens,",",line) }
+    let first = tokens.len()
+    scan_js(s,mut i,mut line,mut tokens,depth)?
+    if i >= s.len() { fail Syntax { line, message: "unclosed JSX expression" } }
+    i += 1
+    if tokens.len() == first {
+        if !child { fail Syntax { line, message: "empty JSX attribute" } }
+        tokens.truncate(start)
+    }
+}
+
+priv fn jsx_props(s: str, mut i: u64, mut line: u64, mut tokens: Vec<Token>, depth: u64) fails { Syntax } {
+    jsx_op(mut tokens,"{",line)
+    let first = true
+    loop {
+        jsx_space(s,mut i,mut line)
+        let b = byte_at(s,i)
+        if i == s.len() || b == '>' || b == '/' { break }
+        if !first { jsx_op(mut tokens,",",line) }
+        first = false
+        if b == '{' {
+            // Spread attributes become object spreads inside the generated
+            // Pulse.jsx call, preserving source order with explicit props.
+            let start = tokens.len()
+            jsx_expr(s,mut i,mut line,mut tokens,depth,false)?
+            if token_word(tokens[start]) != "..." { fail Syntax { line, message: "expected {...props}" } }
+            continue
+        }
+        let name = jsx_name(s,mut i,line)?
+        tokens.push(Token { tag: "str", text: name, line })
+        jsx_op(mut tokens,":",line)
+        jsx_space(s,mut i,mut line)
+        if byte_at(s,i) != '=' {
+            tokens.push(Token { tag: "id", text: "true", line })
+            continue
+        }
+        i += 1
+        jsx_space(s,mut i,mut line)
+        let quote = byte_at(s,i)
+        if quote == '{' {
+            jsx_expr(s,mut i,mut line,mut tokens,depth,false)?
+        } else if quote == '"' || quote == '\'' {
+            i += 1
+            let start = i
+            while i < s.len() && s.byte(i) != quote {
+                if s.byte(i) == '\n' { line += 1 }
+                i += 1
+            }
+            if i >= s.len() { fail Syntax { line, message: "unclosed JSX attribute" } }
+            tokens.push(Token { tag: "str", text: jsx_decode(s[start..i].clone()), line })
+            i += 1
+        } else { fail Syntax { line, message: "expected quoted JSX attribute or {expression}" } }
+    }
+    jsx_op(mut tokens,"}",line)
+}
+
+priv fn jsx_element(s: str, mut i: u64, mut line: u64, mut tokens: Vec<Token>, depth: u64) fails { Syntax } {
+    if depth > 96 { fail Syntax { line, message: "JSX too deeply nested" } }
+    i += 1
+    let tag = if byte_at(s,i) == '>' { "" } else { jsx_name(s,mut i,line)? }
+    tokens.push(Token { tag: "id", text: "Pulse", line })
+    jsx_op(mut tokens,".",line)
+    tokens.push(Token { tag: "id", text: "jsx", line })
+    jsx_op(mut tokens,"(",line)
+    let first = byte_at(tag,0)
+    if tag.is_empty() {
+        tokens.push(Token { tag: "id", text: "null", line })
+    } else if (first >= 'A' && first <= 'Z') || tag.contains(".") {
+        let parts = tag.split(".")
+        for j in 0..parts.len() {
+            if parts[j].is_empty() { fail Syntax { line, message: "empty component name" } }
+            if j > 0 { jsx_op(mut tokens,".",line) }
+            tokens.push(Token { tag: "id", text: parts[j].clone(), line })
+        }
+    } else { tokens.push(Token { tag: "str", text: tag.clone(), line }) }
+    jsx_op(mut tokens,",",line)
+    jsx_props(s,mut i,mut line,mut tokens,depth)?
+    let single = byte_at(s,i) == '/'
+    if single { i += 1 }
+    if byte_at(s,i) != '>' { fail Syntax { line, message: "expected '>' after <$tag" } }
+    i += 1
+    while !single {
+        if i >= s.len() { fail Syntax { line, message: "missing closing </$tag>" } }
+        if s.byte(i) == '<' {
+            if byte_at(s,i+1) == '/' {
+                i += 2
+                let end = if byte_at(s,i) == '>' { "" } else { jsx_name(s,mut i,line)? }
+                jsx_space(s,mut i,mut line)
+                if end != tag || byte_at(s,i) != '>' { fail Syntax { line, message: "expected closing </$tag>" } }
+                i += 1
+                break
+            }
+            jsx_op(mut tokens,",",line)
+            jsx_element(s,mut i,mut line,mut tokens,depth+1)?
+        } else if s.byte(i) == '{' {
+            jsx_expr(s,mut i,mut line,mut tokens,depth,true)?
+        } else {
+            let start = i
+            while i < s.len() && s.byte(i) != '<' && s.byte(i) != '{' {
+                if s.byte(i) == '\n' { line += 1 }
+                i += 1
+            }
+            let text = jsx_text(s[start..i].clone())
+            if !text.is_empty() {
+                jsx_op(mut tokens,",",line)
+                tokens.push(Token { tag: "str", text, line })
+            }
+        }
+    }
+    jsx_op(mut tokens,")",line)
+}

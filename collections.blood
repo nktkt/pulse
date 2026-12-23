@@ -1,0 +1,135 @@
+namespace pulse
+
+pub fn argument(args: Vec<Val>, n: u64) -> Val {
+    args.get_cloned(n) ?? .Undef
+}
+
+priv fn bound(v: Val, size: u64, fallback: u64) -> u64 {
+    if v is .Undef { return fallback }
+    let n = v.number().to_i32_sat().to_i64()
+    if n < 0 { return std.num.max(size.to_i64() + n, 0).to_u64() }
+    std.num.min(n.to_u64(), size)
+}
+
+priv fn at_index(items: Vec<Val>, index: Val) -> Val {
+    let n = index.number().to_i32_sat().to_i64()
+    if n < -items.len().to_i64() { return .Undef }
+    items.get_cloned(bound(index,items.len(),0)) ?? .Undef
+}
+
+pub fn Machine.join_values(vm: Machine, vals: Vec<Val>, delimiter: str) -> str {
+    let out = ""
+    for i in 0..vals.len() {
+        if i > 0 { out.push(delimiter) }
+        out.push(vm.display(vals[i]))
+    }
+    out
+}
+
+pub fn Machine.string_op(mut vm: Machine, name: str, receiver: Val, args: Vec<Val>) -> Val fails { Fault } {
+    let s = vm.display(receiver)
+    let a = argument(args,0)
+    let b = argument(args,1)
+    let key = vm.display(a)
+    match name {
+        "String.toString" => .Str(move s)
+        "String.toUpperCase" => .Str(std.text.ascii_upper_str(s))
+        "String.toLowerCase" => .Str(std.text.ascii_lower_str(s))
+        "String.trim" => .Str(s.trim())
+        "String.startsWith" => .Bool(s.starts_with(key))
+        "String.endsWith" => .Bool(s.ends_with(key))
+        "String.includes" => .Bool(s.contains(key))
+        "String.replaceAll" => .Str(s.replace(key, vm.display(b)))
+        "String.at" => {
+            let values = char_values(s)
+            at_index(values,a)
+        }
+        "String.repeat" => {
+            let n = a.number().to_i32_sat().to_i64()
+            if n < 0 || n > 1000000 || (n > 0 && s.len() > 64000000 / n.to_u64()) {
+                fail Fault { msg: "Invalid repeat count" }
+            }
+            let out = ""
+            for _ in 0..n.to_u64() { out.push(s) }
+            .Str(move out)
+        }
+        "String.split" => {
+            if a is .Undef { return vm.array([.Str(move s)]) }
+            if key.is_empty() { return vm.array(char_values(s)) }
+            let values: Vec<Val> = []
+            for item in s.split(key) { values.push(.Str(item.clone())) }
+            vm.array(move values)
+        }
+        "String.slice" => {
+            let chars = char_values(s)
+            let start = bound(a, chars.len(), 0)
+            let end = bound(b, chars.len(), chars.len())
+            .Str(vm.join_values(chars.slice(start, std.num.max(start,end)), ""))
+        }
+        _ => fail Fault { msg: "Unknown method $name" }
+    }
+}
+
+pub fn Machine.array_op(mut vm: Machine, name: str, receiver: Val, args: Vec<Val>) -> Val needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let a = argument(args,0)
+    if name == "Array.isArray" {
+        if a is .Obj(idx) { return .Bool(vm.heap[idx].tag == "array") }
+        return .Bool(false)
+    }
+    let .Obj(idx) = receiver else { fail Fault { msg: "Expected array" } }
+    if name == "Array.push" {
+        for item in args { vm.heap[idx].items.push(item.clone()) }
+        return .Num(vm.heap[idx].items.len().to_f64())
+    }
+    if name == "Array.pop" { return vm.heap[idx].items.pop() ?? .Undef }
+    let items = vm.heap[idx].items.clone()
+    let size = items.len()
+    let output: Vec<Val> = []
+    match name {
+        "Array.join" => return .Str(vm.join_values(items, if a is .Undef { "," } else { vm.display(a) }))
+        "Array.slice" => {
+            let start = bound(a, size, 0)
+            let end = bound(argument(args,1),size,size)
+            return vm.array(items.slice(start, std.num.max(start,end)))
+        }
+        "Array.reverse" => {
+            for k in 0..size { output.push(items[size - 1 - k].clone()) }
+            vm.heap[idx].items = move output
+            return receiver.clone()
+        }
+        "Array.at" => return at_index(items,a)
+        "Array.includes" => return .Bool(items.contains(a))
+        "Array.indexOf" => {
+            for k in 0..size { if items[k] == a { return .Num(k.to_f64()) } }
+            return .Num(-1.0)
+        }
+        "Array.reduce" => {
+            let start: u64 = if args.len() >= 2 { 0 } else { 1 }
+            if size < start { fail Fault { msg: "Reduce of empty array without an initial value" } }
+            let total = if start == 0 { args[1].clone() } else { items[0].clone() }
+            for k in start..size {
+                total = vm.call(a,.Undef,[move total,items[k].clone(),.Num(k.to_f64()),receiver.clone()])?
+            }
+            return total
+        }
+        _ => {}
+    }
+    for k in 0..size {
+        let v = vm.call(a,.Undef,[items[k].clone(),.Num(k.to_f64()),receiver.clone()])?
+        match name {
+            "Array.map" => output.push(move v)
+            "Array.filter" => if v.truth() { output.push(items[k].clone()) }
+            "Array.some" => if v.truth() { return .Bool(true) }
+            "Array.every" => if !v.truth() { return .Bool(false) }
+            "Array.find" => if v.truth() { return items[k].clone() }
+            _ => {}
+        }
+    }
+    match name {
+        "Array.map" | "Array.filter" => vm.array(move output)
+        "Array.every" => .Bool(true)
+        "Array.some" => .Bool(false)
+        "Array.forEach" | "Array.find" => .Undef
+        _ => fail Fault { msg: "Unknown method $name" }
+    }
+}

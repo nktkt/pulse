@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <title>午後の読書会</title>
+  <link rel="stylesheet" href="page.css">
+</head>
+<body>
+  <main>
+    <div class="issue">BOOK CLUB　/　Vol. 12</div>
+    <h1>午後の読書会</h1>
+    <p>気に入った一冊を持ち寄って、好きな一節を紹介し合います。</p>
+    <button id="info">開催場所を確認</button>
+  </main>
+  <script type="module">
+    document.addEventListener('DOMContentLoaded', () => {
+      const button = document.getElementById('info')
+      button.addEventListener('click', () => {
+        button.textContent = '森の図書室　2階'
+        button.style.backgroundColor = '#326454'
+      })
+    })
+  </script>
+</body>
+</html>

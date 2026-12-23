@@ -1,0 +1,91 @@
+namespace pulse
+
+priv layer CoreFixture = {
+    std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Stdio.Capture
+}
+
+priv fn core_sample(source: str) needs {std.sys.Fs,std.sys.Env, std.tasks.Tasks,std.sys.Stdio,std.sys.Clock} fails {Fault} {
+    let vm = Machine {}
+    vm.initialize("sample.ts",[])
+    for name in ["Buffer","events","buffer","os","util","url"] { vm.bind(0,name,.Native(name.clone())) }
+    let tree = match parse_js(source) {
+        .Ok(tree) => tree
+        .Err(msg) => fail Fault {msg}
+    }
+    vm.execute(tree)?
+}
+
+test "Buffer codecs round trip and avoid splitting multibyte characters" {
+    provide { CoreFixture } {
+        core_sample("""
+            const b = buffer.Buffer.from("Hello")
+            console.log(Buffer.isBuffer(b), b.toString("hex"), b.toString("base64"))
+            console.log(Buffer.from("SGVsbG8=", "base64").toString(), Buffer.byteLength("あ"))
+            console.log(Buffer.from("あ🍙", "utf16le").toString("utf16le"))
+            const buf = Buffer.alloc(5, "x")
+            console.log(buf.write("こんにちは"), buf.toString())
+            console.log(Buffer.concat([b,Buffer.from([32,33])]).toString())
+            """)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "true 48656c6c6f SGVsbG8=\nHello 3\nあ🍙\n3 こxx\nHello !\n"
+    }
+}
+
+test "Buffer views share bytes while Buffer.from copies, numeric IO checks bounds" {
+    provide { CoreFixture } {
+        core_sample("""
+            const b = Buffer.from("abc")
+            const c = Buffer.from(b)
+            const slice = b.subarray(1)
+            slice[0] = 65
+            console.log(b.toString(), c.toString(), b.at(-1), b.includes("Ac"))
+            const n = Buffer.alloc(6)
+            n.writeUInt16BE(256)
+            n.writeInt32LE(-5, 2)
+            console.log(n.readInt32LE(2), n.readUInt16BE(), n.toString("hex"))
+            console.log(JSON.stringify(Buffer.from([1,2,255])))
+            try { n.readUInt32LE(5) } catch (e) { console.log(e.message) }
+            """)?
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.starts_with("aAc abc 99 true\n-5 256 0100fbffffff\n")
+        assert text.contains(r#"{"type":"Buffer","data":[1,2,255]}"#)
+        assert text.ends_with("Buffer offset out of range\n")
+    }
+}
+
+test "EventEmitter snapshots callbacks and detaches a one-shot before recursive emit" {
+    provide { CoreFixture } {
+        core_sample("""
+            const ee = new events.EventEmitter()
+            const f = n => console.log("on",n)
+            ee.on("tick",f).prependOnceListener("tick", n => {
+              console.log("once",n)
+              ee.emit("tick",n+1)
+            })
+            ee.emit("tick",1)
+            ee.off("tick",f)
+            console.log(ee.listenerCount("tick"), ee.emit("tick",3))
+            const done = events.once(ee,"ready")
+            ee.emit("ready",42,"ok")
+            console.log((await done).join(","))
+            """)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "once 1\non 2\non 1\n0 false\n42,ok\n"
+    }
+}
+
+test "URL parameters, file paths, and formatting expose native module functions" {
+    provide { CoreFixture } {
+        core_sample("""
+            const u = new url.URL("../a?q=hello+world&q=two", "https://EXAMPLE.org:8080/b/c")
+            console.log(u.origin, u.pathname, u.searchParams.getAll("q").join("|"))
+            u.searchParams.set("q","a b")
+            u.searchParams.append("count", "2")
+            console.log(u.href, u.searchParams.size)
+            console.log(url.fileURLToPath(url.pathToFileURL("/a b/日本.txt")))
+            console.log(util.format("名前 %s %d", "文", 12), os.endianness())
+            """)?
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.starts_with("https://example.org:8080 /a hello world|two\n")
+        assert text.contains("https://example.org:8080/a?q=a+b&count=2 2\n")
+        assert text.ends_with("/a b/日本.txt\n名前 文 12 LE\n")
+    }
+}

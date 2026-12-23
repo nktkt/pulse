@@ -1,0 +1,12 @@
+* { box-sizing: border-box }
+body { background: #ecece7; color: #222a24; margin: 0; padding: 24px }
+main { margin: 0 auto; max-width: 620px; padding: 34px 38px; border-radius: 20px; background: white }
+.issue { color: #35705f; font-size: 14px; font-weight: 700 }
+h1 { font-size: 36px; margin: 14px 0 10px }
+p { line-height: 1.65; margin: 0 0 24px }
+button { font-size: 16px; padding: 12px 21px; background: #182e26; color: white; border: 0; border-radius: 24px }
+@media (max-width: 490px) {
+  body { padding: 12px }
+  main { padding: 24px }
+  h1 { font-size: 26px }
+}

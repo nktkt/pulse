@@ -1,0 +1,125 @@
+namespace pulse
+
+priv layer Fixture = {
+    std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Stdio.Capture,
+    std.sys.Net.Live, std.sys.SystemProcess, Registry.Offline
+}
+
+test "end to end: init, script, Unicode, tests, build and run with an empty environment" {
+    provide { Fixture } {
+        assert dispatch(["init"],0) == 0
+        assert dispatch(["run","start","--","花子"],0) == 0
+        assert dispatch(["test"],0) == 0
+        assert dispatch(["run","build"],0) == 0
+        let output = std.sys.Fs.read_text("dist/index.js")?
+        assert !output.contains("import ")
+        assert !output.contains(": string")
+        assert dispatch(["dist/index.js","Ken"],0) == 0
+        let log = std.sys.Stdio.Capture.stdout_text()?
+        assert log.contains("Hello, 花子!")
+        assert log.contains("2 passed, 0 failed")
+        assert log.contains("Hello, Ken!")
+    }
+}
+
+test "end to end: run and bundle a linked local dependency" {
+    provide { Fixture } {
+        std.sys.Fs.make_dir_all("library")?
+        std.sys.write_text("library/package.json",r#"{"name":"double","version":"1.0.0","main":"double.ts","bin":{"twice":"cli.js"}}"#)?
+        std.sys.write_text("library/double.ts","export default function two(n: number) { return n * 2; }")?
+        std.sys.write_text("library/cli.js","import two from './double'; console.log(two(Number(process.argv[2])))")?
+        std.sys.write_text("main.ts","import double from 'double'; console.log(double(15));")?
+        assert dispatch(["add","./library"],0) == 0
+        assert dispatch(["ci"],0) == 0
+        assert dispatch(["x","twice","21"],0) == 0
+        assert dispatch(["build","main.ts","--minify","-o","bundle.js"],0) == 0
+        assert dispatch(["remove","double"],0) == 0
+        assert dispatch(["bundle.js"],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("42\n")
+        assert std.sys.Stdio.Capture.stdout_text()?.ends_with("30\n")
+    }
+}
+
+test "errors from scripts, compilation and test cases produce nonzero statuses" {
+    provide { Fixture } {
+        std.sys.write_text("package.json",r#"{"scripts":{"loop":"pulse run loop","other":"another-command foo"}}"#)?
+        assert dispatch(["run","loop"],0) != 0
+        assert dispatch(["run","other"],0) != 0
+        assert dispatch(["-e","process.exitCode = 7"],0) == 7
+        assert dispatch(["-e","throw new Error('failed')"],0) == 1
+        assert dispatch(["-e","const x = 42; x++"],0) == 1
+        assert dispatch(["-e","let x = ;"],0) != 0
+        std.sys.write_text("broken.test.ts", """
+            import {test, expect} from "bun:test";
+            test("a pass", () => expect([1,2]).toEqual([1,2]));
+            test("a failure", () => expect(1).toBe(2));
+            """)?
+        assert dispatch(["test","-t","a pass"],0) == 0
+        assert dispatch(["test"],0) == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("1 passed, 1 failed")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Assertion failed")
+    }
+}
+
+test "bundles retain default named functions, typed arrows and captured variables" {
+    provide { Fixture } {
+        std.sys.write_text("closure.ts", """
+            export default function counter(start: number = 0) {
+              let i = start
+              return () => ++i
+            }
+            const f = counter(10)
+            { const i = 90; console.log(i) }
+            console.log(f(), f(), f())
+            """)?
+        assert dispatch(["build","closure.ts","--minify"],0) == 0
+        assert dispatch(["dist/closure.js"],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.ends_with("90\n11 12 13\n")
+    }
+}
+
+test "file and environment APIs use the Blood filesystem" {
+    provide { Fixture } {
+        std.sys.write_text(".env","PULSE_NAME='花子'\n")?
+        let code = """
+            const output = Pulse.file("value.json")
+            const size = await Pulse.write(output, JSON.stringify({ name: Pulse.env.PULSE_NAME }))
+            const value = await output.json()
+            console.log(value.name, size, output.exists())
+            """
+        assert dispatch(["-e",code],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "花子 17 true\n"
+    }
+}
+
+test "bitwise narrowing and negative array indexes" {
+    provide { Fixture } {
+        let source = """
+            console.log(1<<31, -1>>>0, ~3, -8>>2)
+            console.log([10,20].at(-1), [10,20].at(-3))
+            """
+        assert dispatch(["-e",source],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "-2147483648 4294967295 -4 -2\n20 undefined\n"
+    }
+}
+
+test "handlers convert query strings and response JSON inside the VM" {
+    provide { Fixture } {
+        let .Ok(tree) = parse_js("""
+            Pulse.serve({
+              port: 0,
+              fetch(request: Request) {
+                const q = new URL(request.url).searchParams.get("q")
+                return Response.json({name: q, request: request.method})
+              }
+            })
+            """) else { assert false; return }
+        let vm = Machine {}
+        vm.initialize("api.ts",[])
+        let _ = vm.eval(0,tree)?
+        let res = vm.respond(WebRequest {port: 8080, method:"GET", path:"/?q=Hello%20World", body:""})?
+        assert res.json
+        assert res.status == 200
+        assert res.body == r#"{"name":"Hello World","request":"GET"}"#
+    }
+}

@@ -1,0 +1,339 @@
+namespace pulse
+
+priv fn fs_error_code(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "ENOENT"
+        .Denied => "EACCES"
+        .Exists => "EEXIST"
+        .NotDir => "ENOTDIR"
+        .IsDir => "EISDIR"
+        .Invalid => "EINVAL"
+        .NotEmpty => "ENOTEMPTY"
+        .TimedOut => "ETIMEDOUT"
+        .BrokenPipe => "EPIPE"
+        .WouldBlock => "EAGAIN"
+        _ => "EIO"
+    }
+}
+
+priv fn Machine.fs_failure(mut vm: Machine, op: str, path: str, kind: std.sys.IoKind) -> Fault {
+    let code = fs_error_code(kind)
+    let msg = "$code: ${kind.message()}, $op '$path'"
+    let cell = Cell { tag: "error" }
+    cell.fields.insert("name", .Str("Error"))
+    cell.fields.insert("code", .Str(move code))
+    cell.fields.insert("message", .Str(msg.clone()))
+    cell.fields.insert("syscall", .Str(op.clone()))
+    cell.fields.insert("path", .Str(path.clone()))
+    Fault { msg, value: vm.alloc(move cell) }
+}
+
+priv fn fs_path(vm: Machine, value: Val) -> str fails { Fault } {
+    let path = if value is .Str(s) { s.clone() }
+        else if vm.buffer_bytes(value) is .Some(bytes) { buffer_decode(bytes, "utf8")? }
+        else { fail Fault { msg: "TypeError: expected a filesystem path" } }
+    if path.contains("\0") { fail Fault {msg:"Path cannot contain NUL"} }
+    path
+}
+
+priv fn fs_encoding(vm: Machine, options: Val, fallback: str) -> str fails { Fault } {
+    let enc = if options is .Str(_) { options.clone() } else { vm.get_prop(options, "encoding") }
+    if enc is .Str(s) { return std.text.ascii_lower_str(s) }
+    if enc is .Undef | .Null { return fallback.clone() }
+    fail Fault { msg:"TypeError: encoding must be a string" }
+}
+
+priv fn fs_metadata(kind: std.sys.FileKind) -> Cell {
+    let tag = match kind { .File => "file", .Dir => "dir", .Symlink => "symlink", .Other => "other" }
+    let obj = Cell {tag:"fs.$tag"}
+    for op in ["isFile", "isDirectory", "isSymbolicLink"] {
+        obj.fields.insert(op.clone(), .Native("fs.$op"))
+    }
+    obj
+}
+
+priv fn Machine.fs_stats(mut vm: Machine, path: str, follow: bool, opts: Val) -> Val
+    needs { std.sys.Fs } fails { std.sys.IoError, Fault } {
+    if vm.get_prop(opts, "bigint").truth() { fail Fault {msg:"BigInt stats are unsupported"} }
+    let info = try {
+        if follow { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? }
+        else { std.sys.Fs.lstat(path)? }
+    } catch {
+        e => {
+            if e.kind is .NotFound && vm.get_prop(opts,"throwIfNoEntry") == .Bool(false) { return .Undef }
+            fail e
+        }
+    }
+    let stat = fs_metadata(info.kind)
+    stat.fields.insert("size", .Num(info.len.to_f64()))
+    stat.fields.insert("mode", .Num(info.mode.to_f64()))
+    stat.fields.insert("dev", .Num(info.dev.to_f64()))
+    stat.fields.insert("ino", .Num(info.inode.to_f64()))
+    stat.fields.insert("mtimeMs", .Num(info.modified.ns.to_f64() / 1000000.0))
+    stat.fields.insert("ctimeMs", .Num(info.changed.ns.to_f64() / 1000000.0))
+    vm.alloc(move stat)
+}
+
+priv fn Machine.fs_names(mut vm: Machine, dir: str, opts: Val) -> Val
+    needs { std.sys.Fs } fails { std.sys.IoError, Fault } {
+    let detailed = vm.get_prop(opts,"withFileTypes").truth()
+    let recursive = vm.get_prop(opts,"recursive").truth()
+    let encoding = fs_encoding(vm,opts,"utf8")?
+    let entries: Vec<Val> = []
+    let dirs: Vec<str> = [""]
+    let i: u64 = 0
+    while i < dirs.len() {
+        let base = dirs[i].clone()
+        let root = std.path.join(dir,base)
+        i += 1
+        for entry in std.sys.Fs.list(root)? {
+            let rel = if base.is_empty() { entry.name.clone() } else { std.path.join(base,entry.name) }
+            if recursive && entry.kind is .Dir { dirs.push(rel.clone()) }
+            let text = if detailed { entry.name.clone() } else { rel }
+            let name = if encoding == "buffer" { vm.make_buffer(std.bytes.of_str(text)) }
+                else { Val.Str(buffer_decode(text,encoding)?) }
+            if detailed {
+                let obj = fs_metadata(entry.kind)
+                obj.fields.insert("name",move name)
+                obj.fields.insert("parentPath",.Str(root.clone()))
+                obj.fields.insert("path",.Str(root.clone()))
+                entries.push(vm.alloc(move obj))
+            } else { entries.push(move name) }
+        }
+    }
+    vm.array(move entries)
+}
+
+priv fn fs_mode(vm: Machine, opts: Val, fallback: u32) -> u32 fails { Fault } {
+    let mode = if opts is .Num(_) { opts.clone() } else { vm.get_prop(opts,"mode") }
+    if mode is .Undef | .Null { return fallback }
+    if mode is .Num(n) && n >= 0.0 && n <= 4095.0 && n == n.trunc() { return n.to_u32() }
+    if mode is .Str(s) && !s.is_empty() && s.len() <= 4 {
+        let bits: u32 = 0
+        for i in 0..s.len() {
+            let c = s.byte(i)
+            if c < '0' || c > '7' { fail Fault {msg:"Invalid octal mode"} }
+            bits = bits * 8 + (c - '0').to_u32()
+        }
+        return bits
+    }
+    fail Fault {msg:"Invalid file mode"}
+}
+
+priv fn fs_write(vm: Machine, path: str, value: Val, opts: Val, append: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError, Fault } {
+    let data = if value is .Str(s) { buffer_encode(s,fs_encoding(vm,opts,"utf8")?)? }
+        else { vm.buffer_bytes(value) ?? fail Fault {msg:"Expected a string or Buffer"} }
+    let flag = vm.get_prop(opts,"flag")
+    let mode = if flag is .Str(text) { text.clone() } else if append { "a" } else { "w" }
+    let how: std.sys.OpenHow = match mode {
+        "w" | "w+" => .Truncate
+        "a" | "a+" => .Append
+        "wx" | "wx+" | "ax" | "ax+" => .CreateNew
+        "r+" => .ReadWrite
+        _ => fail Fault {msg:"Unsupported write flag '$mode'"}
+    }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, fs_mode(vm,opts,438)?)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd,data)?
+}
+
+priv fn fs_mkdir(vm: Machine, path: str, opts: Val) -> Val
+    needs { std.sys.Fs } fails { std.sys.IoError, Fault } {
+    let mode = fs_mode(vm,opts,511)?
+    if !vm.get_prop(opts,"recursive").truth() {
+        std.sys.Fs.create_dir_mode(path,mode)?
+        return .Undef
+    }
+    let todo: Vec<str> = []
+    let dir = path.clone()
+    while !dir.is_empty() && !std.sys.Fs.exists(dir)? {
+        todo.push(dir.clone())
+        let parent = std.path.parent(dir) ?? break
+        if parent == dir { break }
+        dir = move parent
+    }
+    if !dir.is_empty() && !(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))?.kind is .Dir) {
+        fail std.sys.IoError {kind:.NotDir, path:dir}
+    }
+    if todo.is_empty() { return .Undef }
+    let first = todo[todo.len()-1].clone()
+    while !todo.is_empty() {
+        let item = todo.pop() ?? break
+        std.sys.Fs.create_dir_mode(item,mode)?
+    }
+    .Str(move first)
+}
+
+priv fn fs_temporary(prefix: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let (_,seed) = std.sys.Fs.temp_seed(prefix)
+    for attempt in 0..256 {
+        let n = seed % 56800235584 + attempt
+        let path = prefix.clone()
+        for _ in 0..6 {
+            let i = n % 62
+            path.push(alphabet[i..i+1])
+            n /= 62
+        }
+        match (try std.sys.Fs.create_dir_mode(path,448)) {
+            .Ok(_) => return path
+            .Err(e) if e.kind is .Exists => continue
+            .Err(e) => fail e.clone()
+        }
+    }
+    fail std.sys.IoError {kind:.Exists, path:prefix.clone()}
+}
+
+priv fn fs_remove(vm: Machine, op: str, path: str, opts: Val)
+    needs { std.sys.Fs } fails { std.sys.IoError, Fault } {
+    let force = op == "rm" && vm.get_prop(opts,"force").truth()
+    let kind = match (try std.sys.Fs.lstat(path)) {
+        .Ok(info) => info.kind
+        .Err(e) if force && e.kind is .NotFound => return
+        .Err(e) => fail e.clone()
+    }
+    if op == "rmdir" && !(kind is .Dir) { fail std.sys.IoError {kind:.NotDir,path:path.clone()} }
+    if kind is .Dir {
+        if op == "unlink" || (op == "rm" && !vm.get_prop(opts,"recursive").truth()) {
+            fail std.sys.IoError {kind:.IsDir,path:path.clone()}
+        }
+        if vm.get_prop(opts,"recursive").truth() {
+            let real = std.sys.Fs.resolve(path)?
+            if real == "/" || real == std.sys.Fs.resolve(".")? { fail Fault {msg:"Cannot recursively remove root or working directory"} }
+            std.sys.Fs.remove_tree(path)?
+            return
+        }
+    }
+    std.sys.Fs.remove(path)?
+}
+
+priv fn Machine.fs_execute(mut vm: Machine, op: str, path: str, args: Vec<Val>) -> Val
+    needs { std.sys.Fs } fails { std.sys.IoError, Fault } {
+    let b = argument(args,1)
+    let c = argument(args,2)
+    match op {
+        "exists" => return .Bool((try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok)
+        "access" => {
+            let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+            if !(b is .Undef) {
+                let flags = b.number()
+                if !flags.is_finite() || flags < 0.0 || flags > 7.0 || flags != flags.trunc() { fail Fault {msg:"Invalid access mode"} }
+                let bits = flags.to_u16()
+                if st.mode != 0 && (((bits & 4) != 0 && (st.mode & 292) == 0) ||
+                    ((bits & 2) != 0 && (st.mode & 146) == 0) || ((bits & 1) != 0 && (st.mode & 73) == 0)) {
+                    fail std.sys.IoError {kind:.Denied,path:path.clone()}
+                }
+            }
+        }
+        "readFile" => {
+            let enc = fs_encoding(vm,b,"buffer")?
+            let bytes = std.sys.Fs.read_regular_bounded(path,67108864)?
+            if enc == "buffer" { return vm.make_buffer(bytes.into_vec()) }
+            return .Str(buffer_decode(bytes,enc)?)
+        }
+        "writeFile" | "appendFile" => fs_write(vm,path,b,c,op == "appendFile")?
+        "readdir" => return vm.fs_names(path,b)?
+        "mkdir" => return fs_mkdir(vm,path,b)?
+        "mkdtemp" => return .Str(fs_temporary(path)?)
+        "unlink" | "rm" | "rmdir" => fs_remove(vm,op,path,b)?
+        "stat" | "lstat" => return vm.fs_stats(path,op == "stat",b)?
+        "copyFile" => {
+            let dest = fs_path(vm,b)?
+            let mode: std.sys.CopyOverwrite = if c == .Num(1.0) { .FailIfExists } else { .Replace }
+            let _ = std.sys.Fs.copy_file_with(path,dest,.{overwrite:mode})?
+        }
+        "rename" => std.sys.Fs.rename(path,fs_path(vm,b)?)?
+        "symlink" => std.sys.Fs.symlink(path,fs_path(vm,b)?)?
+        "link" => std.sys.Fs.link_os(std.path.OsPath.from_str(path),std.path.OsPath.from_str(fs_path(vm,b)?))?
+        "realpath" | "readlink" => {
+            let target = if op == "readlink" { std.sys.Fs.read_link(path)? } else {
+                let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+                std.sys.Fs.resolve(path)?
+            }
+            if fs_encoding(vm,b,"utf8")? == "buffer" { return vm.make_buffer(std.bytes.of_str(target)) }
+            return .Str(move target)
+        }
+        "truncate" => {
+            let count = if b is .Undef { 0.0 } else { b.number() }
+            if !count.is_finite() || count < 0.0 || count > 9007199254740991.0 || count != count.trunc() {
+                fail Fault {msg:"Invalid file size"}
+            }
+            let fd = std.sys.Fs.open(path,.WriteOnly)?
+            defer std.sys.Fs.close(move fd)?
+            std.sys.Fs.truncate(fd,count.to_u64())?
+        }
+        _ => fail Fault {msg:"Unsupported fs API '$op'"}
+    }
+    .Undef
+}
+
+priv fn Machine.fs_request(mut vm: Machine, op: str, args: Vec<Val>) -> Val
+    needs { std.sys.Fs } fails { Fault } {
+    let path = fs_path(vm,argument(args,0))?
+    vm.fs_execute(op,path,args) catch {
+        std.sys.IoError { kind, path: failed } => {
+            fail vm.fs_failure(op,if failed.is_empty() {path} else {failed},kind)
+        }
+        _ => ?
+    }
+}
+
+// Each async operation is a scheduled event. It performs one blocking host
+// operation when dequeued. Promise reactions still run through the microtask queue.
+priv fn Machine.fs_complete(mut vm: Machine, args: Vec<Val>)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if args.len() < 3 { fail Fault {msg:"Invalid fs callback arguments"} }
+    let .Str(op) = args[0] else { fail Fault {msg:"Invalid fs operation"} }
+    let callbacks = args[2] is .Undef
+    let actual = args.slice(3,args.len())
+    let result = try vm.fs_request(op,actual)
+    match result {
+        .Ok(value) => {
+            let values: Vec<Val> = if !callbacks || op == "exists" { [value.clone()] }
+                else if value is .Undef { [.Null] }
+                else { [.Null,value.clone()] }
+            let _ = vm.call(args[1],.Undef,values)?
+        }
+        .Err(error) => {
+            let reason = vm.fault_value(error)
+            let target = if callbacks { args[1].clone() } else { args[2].clone() }
+            let _ = vm.call(target,.Undef,[move reason])?
+        }
+    }
+}
+
+pub fn Machine.fs_api(mut vm: Machine, name: str, receiver: Val, args: Vec<Val>) -> Val
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let pair = name.rsplit_once(".") ?? fail Fault {msg:"Unknown Node API '$name'"}
+    let op = pair.after
+    if pair.before is "path" | "path.posix" { return vm.posix_path(op,args)? }
+    if name == "fs.complete" { vm.fs_complete(args)?; return .Undef }
+    if op is "isFile" | "isDirectory" | "isSymbolicLink" {
+        let .Obj(i) = receiver else { fail Fault {msg:"Expected fs.Stats or Dirent"} }
+        let tag = match op { "isFile" => "fs.file", "isDirectory" => "fs.dir", _ => "fs.symlink" }
+        return .Bool(vm.heap[i].tag == tag)
+    }
+    if pair.before == "fs" && op.ends_with("Sync") {
+        return vm.fs_request(op[..op.len()-4].clone(),args)?
+    }
+    let pending: Vec<Val> = [.Native("fs.complete"),.Num(0.0),.Str(op.clone())]
+    let result = Val.Undef
+    let count = args.len()
+    if pair.before == "fs.promises" {
+        let handles = vm.promise_api("Promise.withResolvers",.Undef,[])?
+        result = vm.get_prop(handles,"promise")
+        pending.push(vm.get_prop(handles,"resolve"))
+        pending.push(vm.get_prop(handles,"reject"))
+    } else {
+        if count == 0 || args[count-1].js_type() != "function" {
+            fail Fault {msg:"Expected a callback for $name"}
+        }
+        count -= 1
+        pending.push(args[count].clone())
+        pending.push(.Undef)
+    }
+    for i in 0..count { pending.push(args[i].clone()) }
+    let _ = vm.promise_api("setTimeout",.Undef,pending)?
+    result
+}

@@ -1,0 +1,291 @@
+namespace pulse
+
+// An in-memory filesystem and the fixed advance of an empty font keep
+// geometry independent of fonts installed on the test host.
+priv fn browser_fixture(source:str, scripts:bool = false, width:f64 = 320.0) -> Machine
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Env,std.tasks.Tasks,std.sys.Clock} fails {Fault} {
+    let vm = Machine {}
+    vm.initialize("index.html",[])
+    vm.dom.vw = width
+    vm.dom.vh = 200.0
+    vm.page_html(source,PageRequest {file:"index.html",scripts})?
+    vm
+}
+
+priv fn browser_find(mut vm:Machine, selector:str) -> Val
+    needs {std.sys.Fs,std.sys.Stdio,std.tasks.Tasks,std.sys.Clock} fails {Fault} {
+    let doc = vm.dom.document.clone()
+    let value = vm.dom_api("DOM.querySelector",doc,[.Str(selector.clone())])?
+    if value is .Null | .Undef { fail Fault {msg:"Expected element $selector"} }
+    value
+}
+
+priv fn browser_bounds(mut vm:Machine, selector:str) -> Val
+    needs {std.sys.Fs,std.sys.Stdio,std.tasks.Tasks,std.sys.Clock} fails {Fault} {
+    let element = browser_find(mut vm,selector)?
+    vm.geometry("DOM.getBoundingClientRect",element,[])?
+}
+
+test "browser cascade combines importance, specificity, inheritance and media queries" {
+    provide { Fixture } {
+        let vm = browser_fixture("""
+            <style>
+              :root { --ink: #123456 }
+              main { font-size: 20px }
+              #card { color: red; width: 140px }
+              main > .tile { color: var(--ink) !important; width: 90px }
+              .tile { background: blue }
+              .tile { background: green }
+              @media (max-width: 400px) { #card { width: 50% } }
+            </style>
+            <main><div class="tile" id="card" style="color:orange;font-size:1.5em"></div></main>
+            """)?
+        let card = browser_find(mut vm,"#card")?
+        let id = node_id(vm,card)?
+        let small = browser_layout(vm,Fonts {},320.0,200.0,"")?
+        assert small.styles[id].color == 0x123456ff
+        assert small.styles[id].font == 30.0
+        assert small.styles[id].val("background-color") == "green"
+        assert small.styles[id].val("width") == "50%"
+        let large = browser_layout(vm,Fonts {},700.0,200.0,".tile { background: purple }")?
+        assert large.styles[id].val("width") == "140px"
+        assert large.styles[id].val("background-color") == "purple"
+    }
+}
+
+test "browser bounds and computed style reflect border box geometry" {
+    provide { Fixture } {
+        let vm = browser_fixture("""
+            <style>
+              body { margin: 0; padding: 10px }
+              #panel { margin: 5px auto; box-sizing: border-box; width: 50%; padding: 4px; border: 2px solid blue }
+              #inside { height: 10vh; background-color: red }
+            </style>
+            <div id="panel"><div id="inside"></div></div>
+            """)?
+        let panel = browser_bounds(mut vm,"#panel")?
+        assert vm.get_prop(panel,"left") == .Num(85.0)
+        assert vm.get_prop(panel,"top") == .Num(15.0)
+        assert vm.get_prop(panel,"width") == .Num(150.0)
+        assert vm.get_prop(panel,"height") == .Num(32.0)
+        let box = browser_bounds(mut vm,"#inside")?
+        assert vm.get_prop(box,"right") == .Num(229.0)
+        assert vm.get_prop(box,"bottom") == .Num(41.0)
+        let inside = browser_find(mut vm,"#inside")?
+        let style = vm.geometry("DOM.getComputedStyle",.Undef,[move inside])?
+        assert vm.get_prop(style,"width") == .Str("138px")
+        assert vm.geometry("DOM.getPropertyValue",style,[.Str("background-color")])? == .Str("red")
+    }
+}
+
+test "browser flex and grid distribute available space across gaps and rows" {
+    provide { Fixture } {
+        let vm = browser_fixture("""
+            <style>
+              body { margin: 0 }
+              main { display: flex; gap: 20px; height: 40px; align-items: center }
+              #a { flex: 1; height: 10px }
+              #b { flex: 2; height: 20px }
+              section { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px }
+              article { height: 16px }
+            </style>
+            <main><div id="a"></div><div id="b"></div></main>
+            <section><article></article><article id="c"></article><article id="d"></article></section>
+            """)?
+        let a = browser_bounds(mut vm,"#a")?
+        let b = browser_bounds(mut vm,"#b")?
+        let c = browser_bounds(mut vm,"#c")?
+        let d = browser_bounds(mut vm,"#d")?
+        assert vm.get_prop(a,"width") == .Num(100.0)
+        assert vm.get_prop(a,"top") == .Num(15.0)
+        assert vm.get_prop(b,"left") == .Num(120.0)
+        assert vm.get_prop(b,"width") == .Num(200.0)
+        assert vm.get_prop(c,"left") == .Num(164.0)
+        assert vm.get_prop(c,"width") == .Num(156.0)
+        assert vm.get_prop(d,"top") == .Num(64.0)
+    }
+}
+
+test "browser HTML scripts require opt-in and external scripts are rejected" {
+    provide { Fixture } {
+        let source = """
+            <!DOCTYPE html><html><head><title>Example</title></head><body>
+            <div id="status">static</div>
+            <script>document.querySelector('#status').textContent = 'executed'</script>
+            </body></html>
+            """
+        let inert = browser_fixture(source)?
+        let before = browser_find(mut inert,"#status")?
+        assert inert.get_prop(before,"textContent") == .Str("static")
+        let active = browser_fixture(source,true)?
+        let after = browser_find(mut active,"#status")?
+        assert active.get_prop(after,"textContent") == .Str("executed")
+        let external = "<script src='external.js'></script>"
+        let _ = browser_fixture(external)?
+        assert (try browser_fixture(external,true)) is .Err(_)
+    }
+}
+
+test "browser coordinate clicks resolve the topmost interactive target and flush jobs" {
+    provide { Fixture } {
+        let vm = browser_fixture("""
+            <style>
+              body { margin: 0 }
+              #under { width: 60px; height: 40px }
+              #overlay { margin-top: -40px; width: 60px; height: 40px; pointer-events: none }
+            </style>
+            <div id="under"></div><div id="overlay"></div>
+            <script>
+              const target = document.querySelector('#under')
+              target.addEventListener('click', () => queueMicrotask(() => target.textContent = 'clicked'))
+            </script>
+            """,true)?
+        let under = browser_find(mut vm,"#under")?
+        let point = vm.geometry("DOM.elementFromPoint",.Undef,[.Num(10.0),.Num(20.0)])?
+        assert point == under
+        vm.page_click("10,20",Fonts {})?
+        assert vm.get_prop(under,"textContent") == .Str("clicked")
+        assert (try vm.page_click("900,900",Fonts {})) is .Err(_)
+    }
+}
+
+test "browser React DOM clicks repaint a stateful component" {
+    provide { Fixture } {
+        let vm = browser_fixture("""
+            <div id="root"></div>
+            <script>
+              import { createRoot } from 'react-dom/client'
+              import { useState } from 'react'
+              function Counter() {
+                const [count, setCount] = useState(0)
+                return <button id="count" onClick={() => setCount(n => n + 1)}>{count}</button>
+              }
+              createRoot(document.querySelector('#root')).render(<Counter/>)
+            </script>
+            """,true)?
+        vm.page_click("#count",Fonts {})?
+        vm.page_click("#count",Fonts {})?
+        let count = browser_find(mut vm,"#count")?
+        assert vm.get_prop(count,"textContent") == .Str("2")
+        let page = browser_layout(vm,Fonts {},320.0,200.0,"")?
+        let painted = false
+        for box in page.boxes { if box.text == "2" { painted = true } }
+        assert painted
+    }
+}
+
+test "browser PNG decodes to the viewport with border, fill and body pixels" {
+    provide { Fixture } {
+        let vm = browser_fixture("""
+            <style>
+              body { margin: 0; background: #123456 }
+              div { width: 8px; height: 6px; background: #fedcba; border: 2px solid #00aabb }
+            </style>
+            <div></div>
+            """)?
+        let layout = browser_layout(vm,Fonts {},24.0,16.0,"")?
+        let png = browser_png(vm,Fonts {},layout,24,16,".")?
+        let decoded = image.decode(png,image.Caps.default())?
+        assert decoded.w == 24 && decoded.h == 16
+        assert be32(decoded.pixels,0) == 0x00aabbff
+        assert be32(decoded.pixels,4*(24*3+4)) == 0xfedcbaff
+        assert be32(decoded.pixels,4*(24*15+23)) == 0x123456ff
+    }
+}
+
+test "browser render rejects invalid viewports, arguments and output paths" {
+    provide { Fixture } {
+        assert run_render([]) != 0
+        assert run_render(["page.html","--width","0"]) != 0
+        assert run_render(["page.html","--height","4097"]) != 0
+        assert run_render(["page.html","--width","wide"]) != 0
+        assert run_render(["page.html","-o","page.jpg"]) != 0
+        assert run_render(["page.html","--click"]) != 0
+        assert run_render(["first.html","second.html"]) != 0
+        let errors = std.sys.Stdio.Capture.stderr_text()?
+        assert errors.contains("Viewport dimensions")
+        assert errors.contains("Expected a .png output path")
+        assert errors.contains("Missing value for --click")
+        assert errors.contains("Expected one input file")
+        assert !std.sys.Fs.exists("page.png")?
+    }
+}
+
+test "browser paints relative image assets while leaving remote sources blank" {
+    provide { Fixture } {
+        let asset = image.Image {w:1,h:1,pixels:[189,52,123,255]}
+        std.sys.Fs.make_dir_all("pages")?
+        std.sys.Fs.write_atomic("pages/swatch.png",image.png_encode(asset)?)?
+        let vm = browser_fixture("""
+            <style>body { margin: 0 } img { display: block; width: 4px; height: 4px }</style>
+            <img src="swatch.png"><img src="https://example.invalid/swatch.png">
+            """)?
+        let layout = browser_layout(vm,Fonts {},8.0,8.0,"")?
+        let bytes = browser_png(vm,Fonts {},layout,8,8,std.sys.Fs.resolve("pages")?)?
+        let decoded = image.decode(bytes,image.Caps.default())?
+        assert be32(decoded.pixels,4*(8*3+3)) == 0xbd347bff
+        assert be32(decoded.pixels,4*(8*5+2)) == 0xffffffff
+    }
+}
+
+test "browser preserves raw script text, ignores embedded JSON and signals document readiness" {
+    provide { Fixture } {
+        let vm = browser_fixture("""
+            <title>Live page</title>
+            <script type="application/json">{"value":"<item>"}</script>
+            <main></main>
+            <script type="module">
+              const target = document.querySelector("main")
+              document.addEventListener("DOMContentLoaded", () => {
+                const id = requestAnimationFrame(() => target.textContent = "unexpected")
+                cancelAnimationFrame(id)
+                requestAnimationFrame(time => {
+                  if (time >= 0 && 1<2) target.textContent = document.title + " " + document.readyState
+                })
+              })
+            </script>
+            """,true)?
+        let main = browser_find(mut vm,"main")?
+        assert vm.get_prop(main,"textContent") == .Str("Live page complete")
+        assert (try browser_fixture("<script SRC = 'test.js'>throw 'bad'</script>",true)) is .Err(Fault {msg,..}) && msg.contains("External scripts")
+    }
+}
+
+test "browser clips positioned children at the parent boundary for pixels and hits" {
+    provide { Fixture } {
+        let vm = browser_fixture("""
+            <style>
+              body { margin: 0; background: white }
+              main { position: relative; width: 40px; height: 24px; overflow: hidden }
+              main > div { position: absolute; right: -10px; bottom: 2px; width: 20px; height: 12px; background: red }
+              section { visibility: hidden; position: fixed; left: 30px; top: 10px; width: 30px }
+              section > div { height: 30px; background: blue }
+            </style>
+            <main><div></div></main><section><div></div></section>
+            """)?
+        let layout = browser_layout(vm,Fonts {},60.0,40.0,"")?
+        let badge = browser_find(mut vm,"main > div:first-child")?
+        assert layout.hit(vm,32.0,12.0) == badge
+        assert layout.hit(vm,43.0,12.0) != badge
+        let bytes = browser_png(vm,Fonts {},layout,60,40,".")?
+        let decoded = image.decode(bytes,image.Caps.default())?
+        assert be32(decoded.pixels,4*(60*12+32)) == 0xff0000ff
+        assert be32(decoded.pixels,4*(60*12+43)) == 0xffffffff
+    }
+}
+
+test "browser local stylesheet links keep their order among inline rules" {
+    provide { Fixture } {
+        std.sys.write_text("page.css","li:nth-child(2) { color: #abc; width: 150px }")?
+        let vm = browser_fixture("""
+            <style>li:nth-child(2) { color: red }</style>
+            <link rel="stylesheet" href="page.css">
+            <style>li:nth-child(2) { width: 160px }</style>
+            <ul><li>first</li><li>last</li></ul>
+            """)?
+        let last = browser_find(mut vm,"ul > li:nth-child(2)")?
+        let style = vm.geometry("DOM.getComputedStyle",.Undef,[move last])?
+        assert vm.get_prop(style,"width") == .Str("160px")
+        assert vm.get_prop(style,"color") == .Str("rgb(170, 187, 204)")
+    }
+}

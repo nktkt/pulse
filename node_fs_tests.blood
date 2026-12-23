@@ -1,0 +1,112 @@
+namespace pulse
+
+test "POSIX paths preserve roots, trailing slashes and multibyte file names" {
+    provide { std.sys.MemFs } {
+        let vm = Machine {}
+        assert vm.posix_path("join",[])? == .Str(".")
+        assert vm.posix_path("join",[.Str("/a"),.Str("/b"),.Str("../c/")])? == .Str("/a/c/")
+        assert vm.posix_path("dirname",[.Str("a///")])? == .Str(".")
+        assert vm.posix_path("basename",[.Str("/x/京都.js"),.Str(".js")])? == .Str("京都")
+        assert vm.posix_path("relative",[.Str("a"),.Str("a")])? == .Str("")
+        assert vm.posix_path("relative",[.Str("/a/b"),.Str("/a/c")])? == .Str("../c")
+        assert vm.posix_path("resolve",[.Str("a"),.Str("/b"),.Str("../c")])? == .Str("/c")
+        assert vm.posix_path("extname",[.Str(".gitignore")])? == .Str("")
+        let parsed = vm.posix_path("parse",[.Str("/lib/京都.test.ts")])?
+        assert vm.get_prop(parsed,"name") == .Str("京都.test")
+        assert vm.posix_path("format",[move parsed])? == .Str("/lib/京都.test.ts")
+    }
+}
+
+test "fs sync methods and directory entries" {
+    provide { Fixture } {
+        let vm = Machine {}
+        let dir = vm.from_json(std.json.Value.parse(r#"{"recursive":true}"#)?)
+        let _ = vm.fs_api("fs.mkdirSync",.Undef,[.Str("one/two"),dir])?
+        let _ = vm.fs_api("fs.writeFileSync",.Undef,[.Str("one/two/hi"),.Str("hello")])?
+        let _ = vm.fs_api("fs.appendFileSync",.Undef,[.Str("one/two/hi"),.Str("!")])?
+        assert vm.fs_api("fs.readFileSync",.Undef,[.Str("one/two/hi"),.Str("utf8")])? == .Str("hello!")
+    }
+}
+
+test "Node fs integrates Buffer, path, directory entries and symlinks" {
+    provide { Fixture } {
+        let source = """
+            import fs from 'node:fs'
+            import path from 'node:path/posix'
+            const folder = fs.mkdtempSync('tmp-')
+            const file = path.join(folder, 'binary.bin')
+            fs.writeFileSync(file, Buffer.from('0001ff','hex'))
+            fs.appendFileSync(file, '7a', { encoding: 'hex' })
+            const stat = fs.statSync(file)
+            const entry = fs.readdirSync(folder,{withFileTypes:true})[0]
+            console.log(path.sep, path.delimiter, entry.name, entry.isFile(), stat.size)
+            console.log(fs.readFileSync(file).toString('hex'))
+            fs.symlinkSync('binary.bin', path.join(folder, 'alias'))
+            const alias = path.join(folder,'alias')
+            console.log(fs.lstatSync(alias).isSymbolicLink(), fs.statSync(alias).isFile())
+            fs.copyFileSync(file, file + '.copy')
+            fs.renameSync(file + '.copy', file + '.tmp')
+            fs.truncateSync(file + '.tmp', 2)
+            console.log(fs.readFileSync(file + '.tmp','hex'))
+            fs.rmSync(folder, {recursive:true})
+            console.log(fs.existsSync(file))
+            """
+        assert dispatch(["-e",source],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "/ : binary.bin true 4\n0001ff7a\ntrue true\n0001\nfalse\n"
+    }
+}
+
+test "Node fs callback ordering and promise errors" {
+    provide { Fixture } {
+        let source = """
+            import { readFile, writeFile } from 'node:fs/promises'
+            const fs = require('fs')
+            await writeFile('memo.txt', '京都')
+            console.log(await readFile('memo.txt', 'utf8'))
+            try { await fs.promises.readFile('missing') } catch (err) {
+              console.log(err.code, err.path)
+            }
+            fs.readFile('memo.txt','utf8',(err, text) => {
+              console.log(err, text)
+              fs.unlink('memo.txt', e => console.log(e, fs.existsSync('memo.txt')))
+            })
+            console.log('scheduled')
+            """
+        assert dispatch(["-e",source],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "京都\nENOENT missing\nscheduled\nnull 京都\nnull false\n"
+    }
+}
+
+test "Node fs reports errors without overwriting exclusively created files" {
+    provide { Fixture } {
+        let src = """
+            const fs = require('node:fs')
+            fs.writeFileSync('data','first',{flag:'wx'})
+            try { fs.writeFileSync('data','second',{flag:'wx'}) }
+            catch (e) { console.log(e.code, e.syscall) }
+            fs.accessSync('data',fs.constants.F_OK)
+            console.log(fs.readFileSync('data','utf-8'))
+            console.log(fs.statSync('none',{throwIfNoEntry:false}))
+            fs.readFile('none',err => console.log(err.code,err.path))
+            fs.rmSync('none',{force:true})
+            """
+        assert dispatch(["-e",src],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "EEXIST writeFile\nfirst\nundefined\nENOENT none\n"
+    }
+}
+
+test "Node fs promises preserve order and recursive listings" {
+    provide { Fixture } {
+        let src = """
+            const f = require('fs/promises')
+            await f.mkdir('src/lib',{recursive:true})
+            await Promise.all([f.writeFile('src/a','a'), f.writeFile('src/lib/b','b')])
+            const files = await f.readdir('src',{recursive:true})
+            console.log(files.length, files.includes('lib/b'))
+            console.log(await f.readFile('src/lib/b','utf8'))
+            await f.rm('src', {recursive:true})
+            """
+        assert dispatch(["-e",src],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "3 true\nb\n"
+    }
+}

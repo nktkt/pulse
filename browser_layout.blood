@@ -1,0 +1,400 @@
+namespace pulse
+
+// A display list also serves as a hit-test tree. Backgrounds precede children
+// and every text run points to its nearest element for event dispatch.
+@derive(Copy)
+pub struct Clip {
+    left:f64 = -1.0e12
+    top:f64 = -1.0e12
+    right:f64 = 1.0e12
+    bottom:f64 = 1.0e12
+}
+
+pub fn Clip.contains(c:Clip,x:f64,y:f64) -> bool {
+    x >= c.left && x < c.right && y >= c.top && y < c.bottom
+}
+
+pub struct PaintBox {
+    clip:Clip = Clip {}
+    id:u64
+    x:f64
+    y:f64
+    w:f64 = 0.0
+    h:f64 = 0.0
+    text:str = ""
+}
+
+pub struct Layout {
+    boxes:Vec<PaintBox> = []
+    styles:Vec<Css> = []
+    rules:Vec<Rule> = []
+    layers:Vec<Vec<u64>> = []
+    page:u64 = 0
+}
+
+@derive(Copy)
+priv struct Edges {
+    l:f64, t:f64, r:f64, b:f64
+}
+
+priv fn insets(s:Css,name:str,width:f64) -> Edges {
+    Edges {l:s.len_px("$name-left",width), r:s.len_px("$name-right",width),
+        t:s.len_px("$name-top",width), b:s.len_px("$name-bottom",width)}
+}
+
+priv fn border_width(s:Css,width:f64) -> f64 {
+    std.num.clamp(s.len_px("border-width",width),0.0,1000.0)
+}
+
+priv fn Css.floating(s:Css) -> bool {
+    let position = s.val("position")
+    position == "absolute" || position == "fixed"
+}
+
+// Keep absolutely positioned descendants with their containing block. They
+// participate in painting and hit testing but never reserve space in a row.
+priv fn Layout.style_tree(mut l:Layout,vm:Machine,id:u64,parent:Css,depth:u64,anchor:u64,visible:bool) fails {Fault} {
+    if depth > 160 { fail Fault {msg:"Page nesting exceeds 160 levels"} }
+    let s = browser_style(vm,id,parent,l.rules)
+    let show = visible && s.display != "none"
+    let next = anchor
+    if show && s.floating() {
+        let base = if s.val("position") == "fixed" { l.page } else { anchor }
+        l.layers[base].push(id)
+        next = id
+    } else if s.val("position") == "relative" && s.display != "inline" { next = id }
+    l.styles[id] = s.clone()
+    for c in vm.dom.nodes[id].children { l.style_tree(vm,c,s,depth+1,next,show)? }
+}
+
+priv fn Layout.overlay(mut l:Layout,vm:Machine,fonts:Fonts,id:u64,x:f64,y:f64,w:f64,h:f64) fails {Fault} {
+    let children = l.layers[id].clone()
+    for child in children {
+        let style = l.styles[child].clone()
+        let left = style.len_px("left",w)
+        let top = style.len_px("top",h)
+        let right = style.len_px("right",w)
+        let bottom = style.len_px("bottom",h)
+        let from_right = style.val("left","auto") == "auto" && style.val("right","auto") != "auto"
+        let from_bottom = style.val("top","auto") == "auto" && style.val("bottom","auto") != "auto"
+        let start = l.boxes.len()
+        let available = std.num.max(0.0,w-left-right)
+        if style.val("width","auto") == "auto" && (from_right || style.val("right","auto") == "auto") {
+            available = std.num.min(available,l.intrinsic(vm,fonts,child,w))
+        }
+        let size = l.box_node(vm,fonts,child,x+left,y+top,available,false)?
+        let dx = if from_right { w-right-l.boxes[start].w } else { 0.0 }
+        let dy = if from_bottom { h-bottom-size } else { 0.0 }
+        let end = l.boxes.len()
+        l.translate(start,end,dx,dy)
+    }
+}
+
+// Clipping is computed after flex alignment and relative offsets, using
+// final coordinates. The same clip is used for pointer events and pixels.
+priv fn Layout.clip_boxes(mut l:Layout,vm:Machine) {
+    let content = Vec.filled(l.styles.len(),Clip {})
+    for i in 0..l.boxes.len() {
+        let id = l.boxes[i].id
+        let s = l.styles[id]
+        let parent = vm.dom.nodes[id].parent ?? l.page
+        let clip = if s.val("position") == "fixed" { Clip {} } else { content[parent] }
+        if !l.boxes[i].text.is_empty() {
+            l.boxes[i].clip = if s.display == "inline" { content[parent] } else { content[id] }
+            continue
+        }
+        l.boxes[i].clip = clip
+        if s.val("overflow") is "hidden" | "clip" | "auto" | "scroll" {
+            let b = l.boxes[i]
+            let border = border_width(s,b.w)
+            clip.left = std.num.max(clip.left,b.x+border)
+            clip.top = std.num.max(clip.top,b.y+border)
+            clip.right = std.num.min(clip.right,b.x+b.w-border)
+            clip.bottom = std.num.min(clip.bottom,b.y+b.h-border)
+        }
+        content[id] = clip
+    }
+}
+
+priv fn Layout.translate(mut l:Layout,first:u64,last:u64,x:f64,y:f64) {
+    if x == 0.0 && y == 0.0 { return }
+    for k in first..last { l.boxes[k].x += x; l.boxes[k].y += y }
+}
+
+priv struct Line {
+    left:f64
+    top:f64
+    width:f64
+    align:str
+    used:f64 = 0.0
+    height:f64 = 0.0
+    begin:u64
+    space:bool = false
+}
+
+priv fn Line.finish(mut line:Line,mut layout:Layout,minimum:f64 = 0.0) {
+    let rest = std.num.max(0.0,line.width-line.used)
+    let offset = match line.align { "center" => rest/2.0, "right" | "end" => rest, _ => 0.0 }
+    let end = layout.boxes.len()
+    layout.translate(line.begin,end,offset,0.0)
+    line.top += std.num.max(minimum,line.height)
+    line.begin = end
+    line.used = 0.0
+    line.height = 0.0
+    line.space = false
+}
+
+priv fn Line.word(mut line:Line,mut layout:Layout,fonts:Fonts,id:u64,text:str) fails {Fault} {
+    if text.is_empty() { return }
+    let s = layout.styles[id]
+    let w = fonts.measure(text,s.font,s.bold)
+    let gap = if line.space && line.used > 0.0 { fonts.measure(" ",s.font,s.bold) } else { 0.0 }
+    let wrap = s.val("white-space") != "nowrap"
+    let h = s.line
+    if wrap && line.used>0.0 && line.used+gap+w > line.width+0.001 {
+        line.finish(mut layout)
+        gap = 0.0
+    }
+    if layout.boxes.len() > 100000 { fail Fault {msg:"Page has too many text runs"} }
+    layout.boxes.push(PaintBox {id,x:line.left+line.used+gap,y:line.top,w,h,text:text.clone()})
+    line.used += gap+w
+    line.height = std.num.max(line.height,h)
+    line.space = false
+}
+
+priv fn Line.text(mut line:Line,mut l:Layout,fonts:Fonts,id:u64,source:str) fails {Fault} {
+    let word = ""
+    for ch in source.chars() {
+        if ch <= 32 || ch >= 0x2e80 {
+            line.word(mut l,fonts,id,word)?
+            word = ""
+            if ch <= 32 {
+                if ch == 10 && (l.styles[id].val("white-space") is "pre" | "pre-wrap") {
+                    let h = l.styles[id].line
+                    line.finish(mut l,h)
+                } else { line.space = true }
+            } else {
+                std.text.push_char(mut word,ch)
+                line.word(mut l,fonts,id,word)?
+                word = ""
+            }
+        } else { std.text.push_char(mut word,ch) }
+    }
+    line.word(mut l,fonts,id,word)?
+}
+
+priv fn browser_label(vm:Machine,id:u64) -> str {
+    let node = vm.dom.nodes[id]
+    if node.tag == "#text" { return node.text.clone() }
+    if node.tag == "input" { return vm.display(node.attrs.lookup("value") ?? node.attrs.lookup("placeholder") ?? .Str("")) }
+    vm.display(vm.get_prop(node.value,"textContent"))
+}
+
+priv fn Layout.intrinsic(l:Layout,vm:Machine,fonts:Fonts,id:u64,available:f64) -> f64 {
+    let s = l.styles[id]
+    let margin = insets(s,"margin",available)
+    let padding = insets(s,"padding",available)
+    let extra = padding.l+padding.r+2.0*border_width(s,available)
+    let natural = fonts.measure(browser_label(vm,id),s.font,s.bold)
+    if vm.dom.nodes[id].tag == "img" { natural = css_number(vm.display(vm.dom.nodes[id].attrs.lookup("width") ?? .Num(160.0)),160.0) }
+    if vm.dom.nodes[id].tag == "input" { natural = std.num.max(natural,140.0) }
+    let w = s.len_px("width",available,-1.0)
+    let size = if w < 0.0 { natural+extra } else if s.val("box-sizing") == "border-box" { w } else { w+extra }
+    std.num.max(0.0,margin.l+margin.r+size)
+}
+
+priv fn Layout.inline_node(mut l:Layout,vm:Machine,fonts:Fonts,id:u64,mut line:Line) fails {Fault} {
+    let node = vm.dom.nodes[id]
+    if l.styles[id].display == "none" || l.styles[id].floating() { return }
+    if node.tag == "#text" {
+        line.text(mut l,fonts,node.parent ?? id,node.text)?
+        return
+    }
+    if node.tag == "br" {
+        let h = l.styles[id].line
+        line.finish(mut l,h)
+        return
+    }
+    for c in node.children { l.inline_node(vm,fonts,c,mut line)? }
+}
+
+priv fn Layout.flow(mut l:Layout,vm:Machine,fonts:Fonts,id:u64,x:f64,y:f64,w:f64) -> f64 fails {Fault} {
+    let node = vm.dom.nodes[id]
+    let line = Line {left:x,top:y,width:w,align:l.styles[id].val("text-align"),begin:l.boxes.len()}
+    if node.tag == "input" { line.text(mut l,fonts,id,browser_label(vm,id))? }
+    let gap = if l.styles[id].display == "flex" { l.styles[id].len_px("gap",w) } else { 0.0 }
+    for child in node.children {
+        let display = l.styles[child].display.clone()
+        if display == "none" || l.styles[child].floating() { continue }
+        if display == "inline" {
+            l.inline_node(vm,fonts,child,mut line)?
+        } else if display == "inline-block" {
+            let width = std.num.min(w,l.intrinsic(vm,fonts,child,w))
+            let space = if line.space && line.used>0.0 { l.styles[id].font*0.28 } else { 0.0 }
+            if line.used > 0.0 && line.used+width+space > w { line.finish(mut l); space = 0.0 }
+            let h = l.box_node(vm,fonts,child,x+line.used+space,line.top,width,true)?
+            line.used += width+space
+            line.height = std.num.max(line.height,h)
+            line.space = false
+        } else {
+            line.finish(mut l)
+            if line.top > y { line.top += gap }
+            line.top += l.box_node(vm,fonts,child,x,line.top,w,false)?
+            line.begin = l.boxes.len()
+        }
+    }
+    line.finish(mut l)
+    line.top-y
+}
+
+priv fn Layout.row(mut l:Layout,vm:Machine,fonts:Fonts,id:u64,x:f64,y:f64,w:f64,min_h:f64) -> f64 fails {Fault} {
+    let s = l.styles[id].clone()
+    let gap = s.len_px("gap",w)
+    let ids:Vec<u64> = []
+    let widths:Vec<f64> = []
+    let weights:Vec<f64> = []
+    let total = 0.0
+    let grows = 0.0
+    let grid = s.display == "grid"
+    for c in vm.dom.nodes[id].children {
+        if l.styles[c].display == "none" || l.styles[c].floating() { continue }
+        if vm.dom.nodes[c].tag == "#text" && vm.dom.nodes[c].text.trim().is_empty() { continue }
+        ids.push(c)
+        let spec = l.styles[c].val("flex").split_whitespace()
+        let grow = if grid { 1.0 } else { std.num.max(0.0,css_number(spec.get_cloned(0) ?? l.styles[c].val("flex-grow"),0.0)) }
+        let width = if grow > 0.0 { 0.0 } else { l.intrinsic(vm,fonts,c,w) }
+        weights.push(grow)
+        widths.push(width)
+        grows += grow
+        total += width
+    }
+    let count = ids.len()
+    if count == 0 { return 0.0 }
+    let columns = count
+    if grid {
+        let template = s.val("grid-template-columns","1fr")
+        if template.starts_with("repeat(") {
+            columns = std.num.clamp(css_number(template[7..].clone().split(",")[0],1.0),1.0,256.0).to_u64()
+        } else { columns = std.num.max(1,template.split_whitespace().len()) }
+    }
+    let free = std.num.max(0.0,w-gap*(columns-1).to_f64())
+    let excess = std.num.max(0.0,free-total)
+    let justify = s.val("justify-content")
+    let offset = 0.0
+    if grows == 0.0 {
+        if justify == "center" { offset = excess/2.0 }
+        if justify is "end" | "flex-end" { offset = excess }
+        if justify == "space-between" && count>1 { gap += excess/(count-1).to_f64() }
+    }
+    let cy = y
+    let begin:u64 = 0
+    while begin < count {
+        let end = std.num.min(count,begin+columns)
+        let cx = x+offset
+        let row_h = if grid { 0.0 } else { min_h }
+        let starts:Vec<u64> = []
+        let heights:Vec<f64> = []
+        for k in begin..end {
+            let width = if grid { free/columns.to_f64() }
+                else if weights[k] > 0.0 { excess*weights[k]/grows }
+                else if total > free { widths[k]*free/total }
+                else { widths[k] }
+            starts.push(l.boxes.len())
+            let h = l.box_node(vm,fonts,ids[k],cx,cy,width,true)?
+            heights.push(h)
+            row_h = std.num.max(row_h,h)
+            cx += width+gap
+        }
+        starts.push(l.boxes.len())
+        for k in 0..heights.len() {
+            let slack = row_h-heights[k]
+            let align = s.val("align-items","stretch")
+            if align == "stretch" && l.styles[ids[begin+k]].val("height").is_empty() {
+                if starts[k]<starts[k+1] { l.boxes[starts[k]].h += slack }
+            } else if align == "center" { l.translate(starts[k],starts[k+1],0.0,slack/2.0) }
+            else if align is "end" | "flex-end" { l.translate(starts[k],starts[k+1],0.0,slack) }
+        }
+        cy += row_h
+        begin = end
+        if begin < count { cy += gap }
+    }
+    cy-y
+}
+
+priv fn Layout.box_node(mut l:Layout,vm:Machine,fonts:Fonts,id:u64,left:f64,top:f64,available:f64,force:bool) -> f64 fails {Fault} {
+    let s = l.styles[id].clone()
+    let node = vm.dom.nodes[id]
+    let margin = insets(s,"margin",available)
+    let pad = insets(s,"padding",available)
+    let border = border_width(s,available)
+    let extra = pad.l+pad.r+border*2.0
+    let vertical = pad.t+pad.b+border*2.0
+    let border_box = s.val("box-sizing") == "border-box"
+    let width = s.len_px("width",available,-1.0)
+    if width < 0.0 || force { width = available-margin.l-margin.r }
+    else if !border_box { width += extra }
+    let adj = if border_box { 0.0 } else { extra }
+    width = std.num.clamp(width,s.len_px("min-width",available),std.num.max(s.len_px("min-width",available),s.len_px("max-width",available,100000.0)+adj))
+    width = std.num.max(extra,width)
+    let space = std.num.max(0.0,available-width-margin.l-margin.r)
+    if s.val("margin-left") == "auto" {
+        margin.l = if s.val("margin-right") == "auto" { space/2.0 } else { space }
+    }
+    let x = left+margin.l
+    let y = top+margin.t
+    let inner = std.num.max(0.0,width-extra)
+    let target = l.boxes.len()
+    l.boxes.push(PaintBox {id,x,y,w:width})
+    let cx = x+pad.l+border
+    let cy = y+pad.t+border
+    let offset = if border_box { vertical } else { 0.0 }
+    let fixed = s.len_px("height",s.vh,-1.0)
+    let minimum = std.num.max(0.0,std.num.max(s.len_px("min-height",s.vh),fixed)-offset)
+    let height = if node.tag == "img" { css_number(vm.display(node.attrs.lookup("height") ?? .Num(100.0)),100.0) }
+        else if node.tag == "#text" {
+            let line = Line {left:cx,top:cy,width:inner,align:s.val("text-align"),begin:l.boxes.len()}
+            line.text(mut l,fonts,id,node.text)?
+            line.finish(mut l)
+            line.top-cy
+        } else if (s.display == "flex" && s.val("flex-direction") != "column") || s.display == "grid" {
+            l.row(vm,fonts,id,cx,cy,inner,minimum)?
+        } else { l.flow(vm,fonts,id,cx,cy,inner)? }
+    if fixed >= 0.0 { height = fixed-offset }
+    height = std.num.max(minimum,height)+vertical
+    l.boxes[target].h = height
+    if !l.layers[id].is_empty() {
+        l.overlay(vm,fonts,id,x+border,y+border,width-2.0*border,height-2.0*border)?
+    }
+    if s.val("position") == "relative" {
+        let dx = s.len_px("left",available,-s.len_px("right",available))
+        let dy = s.len_px("top",s.vh,-s.len_px("bottom",s.vh))
+        let end = l.boxes.len()
+        l.translate(target,end,dx,dy)
+    }
+    margin.t+height+margin.b
+}
+
+pub fn browser_layout(vm:Machine,fonts:Fonts,width:f64,height:f64,extra:str) -> Layout fails {Fault} {
+    if vm.dom.nodes.len() > 50000 { fail Fault {msg:"Too many DOM nodes"} }
+    let page = node_id(vm,vm.dom.document)?
+    let css = ""
+    let nodes:Vec<Val> = []
+    dom_search(vm,page,"style,link",mut nodes,0)
+    for n in nodes {
+        let id = node_id(vm,n)?
+        if vm.dom.nodes[id].tag == "link" { css.push(vm.dom.sheets.lookup(id) ?? "") }
+        else { css.push(vm.display(vm.get_prop(n,"textContent"))) }
+        css.push("\n")
+    }
+    css.push(extra)
+    let styles:Vec<Css> = Vec.filled(vm.dom.nodes.len(),Css {})
+    let l = Layout {page,styles,rules:browser_rules(css,width),layers:Vec.filled(vm.dom.nodes.len(),[])}
+    let base = Css {vw:width,vh:height}
+    for child in vm.dom.nodes[page].children {
+        l.style_tree(vm,child,base,0,page,true)?
+        if l.styles[child].display != "none" && !l.styles[child].floating() { let _ = l.box_node(vm,fonts,child,0.0,0.0,width,false)? }
+    }
+    l.overlay(vm,fonts,page,0.0,0.0,width,height)?
+    l.clip_boxes(vm)
+    l
+}

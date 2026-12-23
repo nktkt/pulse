@@ -1,0 +1,438 @@
+namespace pulse
+
+// Packets use their own indices. No heap handle or mutable backing store
+// crosses a task boundary, including references repeated in a cyclic object.
+priv struct Packet {
+    root: Val = .Undef
+    cells: Vec<Cell> = []
+    buffers: Vec<Vec<u8>> = []
+}
+
+priv fn packet_ref(value: Val, mut ids: Map<u64,u64>, mut pending: Vec<u64>) -> Val fails { Fault } {
+    if value is .Obj(i) {
+        if ids.lookup(i) is .Some(local) { return .Obj(local) }
+        let local = pending.len()
+        ids.insert(i,local)
+        pending.push(i)
+        return .Obj(local)
+    }
+    if value.js_type() == "function" || value is .Native(_) {
+        fail Fault {msg:"DataCloneError: functions and native objects cannot be cloned"}
+    }
+    value.clone()
+}
+
+priv fn Machine.packet(vm: Machine, value: Val) -> Packet fails {Fault} {
+    let ids = Map.new<u64,u64>()
+    let pending: Vec<u64> = []
+    let packet = Packet {root:packet_ref(value,mut ids,mut pending)?}
+    while packet.cells.len() < pending.len() {
+        let i = pending[packet.cells.len()]
+        let source = vm.heap[i]
+        let cell = Cell {tag:source.tag.clone()}
+        if source.tag == "buffer" {
+            let bytes = vm.buffer_bytes(.Obj(i)) ?? []
+            cell.buffer = BufferView {slot:packet.buffers.len(),len:bytes.len()}
+            packet.buffers.push(move bytes)
+        } else {
+            if !(source.tag is "object" | "array" | "error") {
+                fail Fault {msg:"DataCloneError: cannot clone ${source.tag}"}
+            }
+            for item in source.items { cell.items.push(packet_ref(item,mut ids,mut pending)?) }
+            for (key,item) in source.fields.entries() {
+                cell.fields.insert(key.clone(),packet_ref(item,mut ids,mut pending)?)
+            }
+        }
+        packet.cells.push(move cell)
+    }
+    packet
+}
+
+priv fn rebase_ref(value: Val, base: u64) -> Val {
+    if value is .Obj(i) { return .Obj(base+i) }
+    value.clone()
+}
+
+priv fn Machine.unpack_message(mut vm: Machine, packet: Packet) -> Val {
+    let base = vm.heap.len()
+    for cell in packet.cells {
+        if cell.tag == "buffer" {
+            let _ = vm.make_buffer(packet.buffers[cell.buffer.slot].clone())
+            continue
+        }
+        let copy = Cell {tag:cell.tag.clone()}
+        for item in cell.items { copy.items.push(rebase_ref(item,base)) }
+        for (key,item) in cell.fields.entries() { copy.fields.insert(key.clone(),rebase_ref(item,base)) }
+        vm.heap.push(move copy)
+    }
+    rebase_ref(packet.root,base)
+}
+
+pub struct ThreadState {
+    // Env is a thread-local service. These values are captured before forking.
+    arch: str = ""
+    home: str = ""
+    tmpdir: str = ""
+    hostname: str = ""
+    next_id: u64 = 1
+    id: u64 = 0
+    parent_handle: Val = .Null
+    port: Val = .Null
+    data: Val = .Null
+    file: str = ""
+    source: str = ""
+    inline: bool = false
+    launched: bool = false
+    inflight: bool = false
+    closed: bool = false
+    cancelled: bool = false
+    finished: bool = false
+    timer_allowed: bool = false
+    error: str = ""
+    error_kind: str = "Error"
+    status: f64 = 0.0
+    inbox: Vec<Packet> = []
+    outbox: Vec<Packet> = []
+}
+
+pub fn Machine.thread_prop(vm: Machine, key: str) -> Val {
+    match key {
+        "default" => .Native("worker_threads")
+        "Worker" => .Native("worker_threads.Worker")
+        "workerData" => vm.threads.data.clone()
+        "isMainThread" => .Bool(vm.threads.id == 0)
+        "isInternalThread" => .Bool(false)
+        "threadId" => .Num(vm.threads.id.to_f64())
+        "parentPort" => vm.threads.port.clone()
+        _ => .Undef
+    }
+}
+
+priv fn Machine.new_worker(mut vm: Machine, entry: Val, options: Val) -> Val
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if vm.threads.id != 0 { fail Fault {msg:"Nested workers are unsupported"} }
+    if vm.workers.len() >= 128 { fail Fault {msg:"Too many active workers"} }
+    let inline = vm.get_prop(options,"eval").truth()
+    let src = if entry is .Obj(_) && !inline {
+        vm.node_core("url.fileURLToPath",.Undef,[entry.clone()])?
+    } else { entry.clone() }
+    let .Str(text) = src else { fail Fault {msg:"Expected worker filename or eval source"} }
+    let file = if inline { "[worker eval].js" } else { std.sys.Fs.resolve(text) ?? text.clone() }
+    let id = vm.threads.next_id
+    let data = vm.packet(vm.get_prop(options,"workerData"))?
+    let proc = vm.variable(0,"process")?
+    let env = vm.get_prop(options,"env")
+    if env is .Undef { env = vm.get_prop(proc,"env") }
+    let vars = Cell {}
+    if env is .Obj(i) {
+        for (key,value) in vm.heap[i].fields.entries() { vars.fields.insert(key.clone(),.Str(vm.display(value))) }
+    } else { fail Fault {msg:"Expected an object for Worker env"} }
+    let args: Vec<str> = []
+    if vm.get_prop(options,"argv") is .Obj(i) {
+        for value in vm.heap[i].items { args.push(vm.display(value)) }
+    }
+    let worker = Cell {tag:"emitter"}
+    worker.fields.insert("threadId",.Num(id.to_f64()))
+    for name in ["postMessage","terminate","ref","unref"] { worker.fields.insert(name.clone(),.Native("worker_threads.$name")) }
+    let handle = vm.alloc(move worker)
+    vm.threads.next_id += 1
+    let child = Machine {threads: ThreadState {
+        arch:vm.threads.arch.clone(), home:vm.threads.home.clone(), tmpdir:vm.threads.tmpdir.clone(),
+        hostname:vm.threads.hostname.clone(), parent_handle:handle.clone(), id, file:file.clone(),
+        inline, source:if inline { text.clone() } else { "" }
+    }}
+    child.init_globals(file,args,move vars)
+    let child_proc = child.variable(0,"process")?
+    for key in ["pid","execPath"] {
+        let value = vm.get_prop(proc,key)
+        if value is .Num(_) | .Str(_) { child.set_prop(child_proc,key,move value)? }
+    }
+    let port = Cell {tag:"emitter"}
+    for name in ["postMessage","close","ref","unref","start"] { port.fields.insert(name.clone(),.Native("worker_threads.$name")) }
+    child.threads.port = child.alloc(move port)
+    child.threads.data = child.unpack_message(data)
+    vm.workers.push(move child)
+    handle
+}
+
+pub fn Machine.worker_api(mut vm: Machine, name: str, receiver: Val, args: Vec<Val>) -> Val
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails {Fault} {
+    let a = argument(args,0)
+    match name {
+        "worker_threads.Worker" => vm.new_worker(a,argument(args,1))?
+        "worker_threads.postMessage" => {
+            if args.is_empty() { fail Fault {msg:"postMessage requires a value"} }
+            let transfers = argument(args,1)
+            if !(transfers is .Undef | .Null) && !(transfers is .Obj(i) && vm.heap[i].tag == "array" && vm.heap[i].items.is_empty()) {
+                fail Fault {msg:"Worker transfer lists are unsupported"}
+            }
+            let packet = vm.packet(a)?
+            if vm.threads.id != 0 && receiver == vm.threads.port {
+                if !vm.threads.closed { vm.threads.outbox.push(move packet) }
+                return .Undef
+            }
+            for i in 0..vm.workers.len() {
+                if vm.workers[i].threads.parent_handle == receiver {
+                    vm.workers[i].threads.inbox.push(move packet)
+                    break
+                }
+            }
+            .Undef
+        }
+        "worker_threads.close" => {
+            vm.threads.closed = true
+            vm.threads.inbox.clear()
+            .Undef
+        }
+        "worker_threads.terminate" => {
+            let status = Val.Undef
+            for i in 0..vm.workers.len() {
+                if vm.workers[i].threads.parent_handle == receiver {
+                    vm.workers[i].threads.cancelled = true
+                    status = .Num(1.0)
+                    break
+                }
+            }
+            vm.promise_api("Promise.resolve",.Undef,[move status])?
+        }
+        "worker_threads.ref" | "worker_threads.unref" => receiver.clone()
+        "worker_threads.start" => .Undef
+        _ => fail Fault {msg:"Unsupported worker_threads method $name"}
+    }
+}
+
+priv fn Machine.worker_listening(vm: Machine) -> bool {
+    if vm.threads.closed { return false }
+    let .Obj(i) = vm.threads.port else { return false }
+    for listener in vm.heap[i].items {
+        if vm.get_prop(listener,"name") == .Str("message") { return true }
+    }
+    false
+}
+
+priv fn Machine.run_worker(mut vm: Machine)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    vm.threads.timer_allowed = vm.threads.launched && (vm.threads.inbox.is_empty() || !vm.worker_listening())
+    if !vm.threads.launched {
+        vm.threads.launched = true
+        vm.started = std.sys.Clock.now()
+        let path = vm.threads.file.clone()
+        let source = if vm.threads.inline { vm.threads.source.clone() } else {
+            std.sys.Fs.read_text(path) ?? fail Fault {msg:"Cannot read worker file $path"}
+        }
+        vm.threads.source = ""
+        let bundle = match load_program(path,source,false) {
+            .Ok(program) => program
+            .Err(msg) => fail Fault {msg}
+        }
+        let tree = match parse_js(bundle.code) {
+            .Ok(tree) => tree
+            .Err(msg) => fail Fault {msg}
+        }
+        let _ = vm.eval(0,tree)?
+    }
+    vm.drain_jobs()?
+    vm.threads.finished = vm.events.timers.is_empty() && !vm.worker_listening()
+    if vm.threads.finished {
+        let proc = vm.variable(0,"process")?
+        vm.threads.status = exit_status(vm.get_prop(proc,"exitCode")).to_f64()
+    }
+}
+
+priv fn worker_task(input: Machine) -> Machine
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let vm = input.clone()
+    if vm.threads.cancelled {
+        vm.threads.finished = true
+        vm.threads.status = 1.0
+        return vm
+    }
+    if (try vm.run_worker()) is .Err(e) {
+        vm.threads.finished = true
+        if e.kind == "exit" { vm.threads.status = exit_status(e.value).to_f64() }
+        else {
+            vm.threads.status = 1.0
+            vm.threads.error = e.msg.clone()
+            if vm.get_prop(e.value,"name") is .Str(name) { vm.threads.error_kind = name.clone() }
+            if vm.get_prop(e.value,"message") is .Str(message) { vm.threads.error = message.clone() }
+            if vm.threads.error.is_empty() { vm.threads.error = "Worker failed" }
+        }
+    }
+    vm
+}
+
+// A worker runs until it has processed its messages and microtasks, or
+// one timer. Yielding between timers lets the parent terminate intervals.
+pub fn Machine.worker_timer(mut vm: Machine) -> bool {
+    if vm.threads.id == 0 || vm.depth > 0 { return true }
+    if !vm.threads.timer_allowed { return false }
+    vm.threads.timer_allowed = false
+    true
+}
+
+priv fn Machine.worker_due(vm: Machine) -> u64 {
+    if vm.threads.cancelled || !vm.threads.launched || (!vm.threads.inbox.is_empty() && vm.worker_listening()) { return 0 }
+    let due = std.u64.MAX
+    for timer in vm.events.timers { if timer.due < due { due = timer.due } }
+    due
+}
+
+priv fn Machine.deliver_worker(mut vm: Machine, handle: Val)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails {Fault} {
+    for i in 0..vm.workers.len() {
+        if vm.workers[i].threads.parent_handle != handle { continue }
+        let messages = vm.workers[i].threads.outbox.clone()
+        vm.workers[i].threads.outbox.clear()
+        let finished = vm.workers[i].threads.finished
+        let status = vm.workers[i].threads.status
+        let error = vm.workers[i].threads.error.clone()
+        let kind = vm.workers[i].threads.error_kind.clone()
+        if finished { let _ = vm.workers.try_remove(i) }
+        for packet in messages {
+            let value = vm.unpack_message(packet)
+            let _ = vm.event_op("events.prototype.emit",handle,[.Str("message"),move value])?
+        }
+        if !error.is_empty() {
+            let value = vm.error_value(kind,error)
+            let _ = vm.event_op("events.prototype.emit",handle,[.Str("error"),move value])?
+        }
+        if finished {
+            vm.set_prop(handle,"threadId",.Num(-1.0))?
+            let _ = vm.event_op("events.prototype.emit",handle,[.Str("exit"),.Num(status)])?
+        }
+        break
+    }
+}
+
+// Each worker has its own cancellation scope. The notification comes from
+// the worker on normal completion, or from the parent's terminate() handler.
+// Cancelling this scope cannot interrupt a sibling's interpreter.
+priv fn interruptible_worker(input: Machine, signal: std.sync.WaitFlag) -> Machine
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    scope {
+        let task = fork {
+            let output = worker_task(input)
+            signal.notify_all()
+            output
+        }
+        let _ = signal.wait_cancel(.None)
+        std.tasks.scope_token().cancel()
+        std.tasks.Task.join_ok(move task)
+    }
+}
+
+priv fn Machine.parent_timers(mut vm: Machine, indexes: Vec<u64>, signals: Vec<std.sync.WaitFlag>, done: std.sync.WaitFlag)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails {Fault} {
+    vm.threads.inflight = true
+    defer { vm.threads.inflight = false }
+    loop {
+        for pos in 0..indexes.len() {
+            if vm.workers[indexes[pos]].threads.cancelled { signals[pos].notify_all() }
+        }
+        if done.is_set() { break }
+        if vm.events.ticks.is_empty() && vm.events.head == vm.events.queue.len() {
+            if vm.events.timers.is_empty() { break }
+            let due = std.u64.MAX
+            for timer in vm.events.timers { if timer.due < due { due = timer.due } }
+            let now = std.sys.Clock.now()
+            if due > now && done.wait_timeout(due-now) { break }
+        }
+        if !vm.next_job()? { break }
+    }
+}
+
+priv fn Machine.fork_workers(mut vm: Machine, indexes: Vec<u64>) -> Vec<Machine>
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails {Fault} {
+    // No parent work can request cancellation. Avoid per-worker monitors.
+    if vm.events.timers.is_empty() && vm.events.ticks.is_empty() && vm.events.head == vm.events.queue.len() {
+        if indexes.len() > 1 { return std.tasks.par_map(indexes, |i| worker_task(vm.workers[i])) }
+        let input = vm.workers[indexes[0]].clone()
+        return scope {
+            let task = fork { worker_task(input) }
+            [std.tasks.Task.join_ok(move task)]
+        }
+    }
+    let inputs: Vec<Machine> = []
+    let positions: Vec<u64> = []
+    let signals = Vec.new_linear<std.sync.WaitFlag>()
+    for i in indexes {
+        positions.push(inputs.len())
+        inputs.push(vm.workers[i].clone())
+        vm.workers[i].threads.inbox.clear()
+        signals.push_linear(std.sync.WaitFlag.new())
+    }
+    defer std.Vec.drain_with(move signals, |move flag: std.sync.WaitFlag| { std.sync.WaitFlag.close(move flag) })
+    let done = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move done)
+    let results = scope {
+        let batch = fork {
+            let outputs = std.tasks.par_map(positions, |p| interruptible_worker(inputs[p],signals[p]))
+            done.notify_all()
+            outputs
+        }
+        let timer_result = try vm.parent_timers(indexes,signals,done)
+        if timer_result is .Err(_) {
+            for p in positions { signals[p].notify_all() }
+        }
+        let outputs = std.tasks.Task.join_ok(move batch)
+        if timer_result is .Err(error) { fail error }
+        outputs
+    }
+    // Parent timer callbacks may have posted new messages while tasks owned
+    // their isolated heaps. Merge the new inbox only after joining the batch.
+    for pos in positions {
+        let i = indexes[pos]
+        if vm.workers[i].threads.cancelled {
+            results[pos].threads.status = 1.0
+            results[pos].threads.finished = true
+            results[pos].threads.error = ""
+            results[pos].threads.outbox.clear()
+        } else {
+            for packet in vm.workers[i].threads.inbox { results[pos].threads.inbox.push(packet.clone()) }
+        }
+    }
+    results
+}
+
+pub fn Machine.worker_turn(mut vm: Machine) -> bool
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if vm.threads.id != 0 {
+        if vm.threads.inbox.is_empty() || !vm.worker_listening() { return false }
+        let port = vm.threads.port.clone()
+        let packet = vm.threads.inbox.remove(0) ?? return false
+        let value = vm.unpack_message(packet)
+        let _ = vm.event_op("events.prototype.emit",port,[.Str("message"),move value])?
+        return true
+    }
+    if vm.workers.is_empty() || vm.threads.inflight { return false }
+    let earliest = std.u64.MAX
+    for worker in vm.workers {
+        let due = worker.worker_due()
+        if due < earliest { earliest = due }
+    }
+    if earliest == std.u64.MAX { return false }
+    for timer in vm.events.timers { if timer.due <= earliest { return false } }
+    let now = std.sys.Clock.now()
+    let until = if earliest > now { earliest } else { now }
+    let todo: Vec<u64> = []
+    let fresh: Vec<Val> = []
+    for i in 0..vm.workers.len() {
+        if vm.workers[i].worker_due() > until { continue }
+        todo.push(i)
+        if !vm.workers[i].threads.launched && !vm.workers[i].threads.cancelled {
+            fresh.push(vm.workers[i].threads.parent_handle.clone())
+        }
+    }
+    for handle in fresh { let _ = vm.event_op("events.prototype.emit",handle,[.Str("online")])? }
+    // Tasks own independent interpreters. The parent never touches a child
+    // until the pool has joined all work and returned each updated heap.
+    let results = vm.fork_workers(todo)?
+    let completed: Vec<Val> = []
+    for i in todo { completed.push(vm.workers[i].threads.parent_handle.clone()) }
+    while !results.is_empty() {
+        let i = todo[results.len()-1]
+        vm.workers[i] = results.pop() ?? return false
+    }
+    for handle in completed { vm.deliver_worker(handle)? }
+    true
+}

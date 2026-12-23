@@ -1,0 +1,9 @@
+namespace pulse
+pub struct Js {
+    kind: str
+    text: str = ""
+    declaration: str = ""
+    arrow: bool = false
+    children: Vec<Js> = []
+    line: u64 = 0
+}

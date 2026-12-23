@@ -1,0 +1,82 @@
+namespace pulse
+
+test "local HTTP parses paths, query strings, length and expectations" {
+    let parsed = web_head("POST /items?x=2 HTTP/1.1\r\nHost: localhost\r\ncontent-LENGTH: 6\r\nExpect: 100-continue")?
+    assert parsed.request.method == "POST"
+    assert parsed.request.path == "/items?x=2"
+    assert parsed.expect_continue && parsed.length == 6
+    assert web_head("GET / HTTP/1.0")?.length == 0
+}
+
+test "local HTTP rejects ambiguous framing and unsupported methods" {
+    for malformed in [
+        "invalid", "GET file HTTP/1.1", "GET / HTTP/2", "POST / HTTP/1.1\r\nContent-Length: +1",
+        "GET / HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0",
+    ] {
+        let .Err(err) = try web_head(malformed) else { assert false; return }
+        assert err.status == 400
+    }
+    let .Err(size) = try web_head("POST / HTTP/1.1\r\nContent-Length: 99999999999999999999999") else { assert false; return }
+    assert size.status == 413
+    let .Err(method) = try web_head("DELETE / HTTP/1.1") else { assert false; return }
+    assert method.status == 405
+    let .Err(chunked) = try web_head("POST / HTTP/1.1\r\nTransfer-Encoding: chunked") else { assert false; return }
+    assert chunked.status == 501
+}
+
+test "HEAD counts UTF-8 bytes, JSON uses its own type, 204 omits the body" {
+    let reply = WebReply { status: 201, body: "日本語", json: true }
+    let headers = web_response(reply, true).to_str()?
+    assert headers.starts_with("HTTP/1.1 201 Created\r\n")
+    assert headers.contains("Content-Type: application/json\r\n")
+    assert headers.ends_with("Content-Length: 9\r\n\r\n")
+    assert web_response(reply, false).to_str()? == "${headers}日本語"
+    let empty = web_response(WebReply { status: 204, body: "ignored" }, false).to_str()?
+    assert empty.ends_with("\r\n\r\n")
+    assert !empty.contains("Content-Length")
+}
+
+test "a loopback request can mutate the enclosing handler state" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Env.Empty } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(client, "POST /greet HTTP/1.1\r\nContent-Length: 6\r\n\r\n京都")?
+        std.sys.Net.shutdown_write(client)?
+        let count: u64 = 0
+        web_exchange(fd) { request =>
+            count += 1
+            let greeting = std.sys.Env.var("GREETING") ?? "Hello"
+            WebReply { body: "$greeting ${request.body}" }
+        }?
+        std.sys.Net.shutdown_write(fd)?
+        let data = std.bytes.Bytes.new()
+        while std.sys.Net.recv(client, mut data)? > 0 {}
+        assert count == 1
+        assert data.to_str()?.ends_with("\r\n\r\nHello 京都")
+    }
+}
+
+test "async handlers serve JSX as escaped UTF-8 HTML" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        let vm = Machine {}
+        vm.initialize("app.tsx",[])
+        let .Ok(tree) = parse_js("""
+            Pulse.serve({
+                async fetch(req) {
+                    const page = await Promise.resolve(<p>{req.method} &amp; 京都</p>)
+                    return new Response(page)
+                }
+            })
+            """) else { assert false; return }
+        vm.execute(tree)?
+        let reply = vm.respond(WebRequest {method:"GET",path:"/",body:""})?
+        let text = web_response(reply,false).to_str()?
+        assert text.contains("Content-Type: text/html; charset=utf-8\r\n")
+        assert text.ends_with("<p>GET &amp; 京都</p>")
+    }
+}

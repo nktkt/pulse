@@ -1,0 +1,68 @@
+namespace pulse
+
+test "read_scripts tolerates missing files and unrelated package fields" {
+    provide { std.sys.MemFs } {
+        let .Ok(empty) = read_scripts() else { assert false; return }
+        assert empty.len() == 0
+        std.sys.write_text("package.json", r#"{"private":true,"dependencies":{"tool":"*"}} "#)?
+        let .Ok(none) = read_scripts() else { assert false; return }
+        assert none.len() == 0
+        std.sys.write_text("package.json", r#"{"scripts":{"lint:all":"echo \"ok\""},"other":null}"#)?
+        let .Ok(scripts) = read_scripts() else { assert false; return }
+        assert scripts.get("lint:all")? == "echo \"ok\""
+    }
+}
+
+test "read_scripts refuses invalid manifests and non-string scripts" {
+    provide { std.sys.MemFs } {
+        for bad in ["[]", r#"{"scripts":null}"#, r#"{"scripts":[]}"#, r#"{"scripts":{"start":3}}"#, r#"{"scripts":{}}{}"#] {
+            std.sys.write_text("package.json", bad)?
+            assert read_scripts() is .Err
+        }
+    }
+}
+
+test "init creates usable scripts and preserves ignore rules" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text(".gitignore", "notes.md\n")?
+        assert init_project(".") == 0
+        assert std.sys.Fs.read_text(".gitignore")? == "notes.md\n"
+        assert std.sys.Fs.read_text("index.ts")?.contains("greet.ts")
+        assert std.sys.Fs.read_text("index.ts")?.ends_with("\n")
+        assert std.sys.Fs.read_text("greet.test.ts")?.contains("pulse:test")
+        let .Ok(scripts) = read_scripts() else { assert false; return }
+        assert scripts.get("start")? == "pulse run index.ts"
+        assert scripts.get("test")? == "pulse test"
+        assert scripts.get("build")? == "pulse build index.ts --outdir dist"
+    }
+}
+
+test "init refuses conflicting files before writing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("greet.test.ts", "user content")?
+        assert init_project(".") == 1
+        assert !std.sys.Fs.exists("package.json")?
+        assert std.sys.Fs.read_text("greet.test.ts")? == "user content"
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("greet.test.ts")
+    }
+}
+
+test "init creates nested directories with valid project names" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert init_project("demo/Awesome-App") == 0
+        assert std.sys.Fs.read_text("demo/Awesome-App/package.json")?.contains("awesome-app")
+        assert std.sys.Fs.read_text("demo/Awesome-App/.gitignore")?.contains("node_modules")
+        assert init_project("my project") == 0
+        assert std.sys.Fs.read_text("my project/package.json")?.contains("pulse-app")
+    }
+}
+
+test "init preserves dangling symlinks" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.symlink("missing.ts", "index.ts")?
+        assert init_project(".") == 1
+        assert std.sys.Fs.read_link("index.ts")? == "missing.ts"
+        assert !std.sys.Fs.exists("missing.ts")?
+        assert !std.sys.Fs.exists("package.json")?
+    }
+}

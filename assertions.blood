@@ -1,0 +1,86 @@
+namespace pulse
+
+priv fn Machine.deep_equal(vm: Machine, a: Val, b: Val, level: u64) -> bool {
+    if a == b { return true }
+    let .Obj(i) = a else { return false }
+    let .Obj(j) = b else { return false }
+    if level > 32 { return false }
+    let x = vm.heap[i]
+    let y = vm.heap[j]
+    if x.tag != y.tag || x.fields.len() != y.fields.len() || x.items.len() != y.items.len() { return false }
+    if x.tag == "buffer" { return vm.buffer_bytes(a) == vm.buffer_bytes(b) }
+    for k in 0..x.items.len() {
+        if !vm.deep_equal(x.items[k],y.items[k],level+1) { return false }
+    }
+    for key in x.fields.keys_view() {
+        if !y.fields.contains(key) || !vm.deep_equal(vm.get_prop(a,key),vm.get_prop(b,key),level+1) { return false }
+    }
+    true
+}
+
+pub fn Machine.suite(mut vm: Machine, kind: str, args: Vec<Val>) -> Val needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let name = vm.display(argument(args,0))
+    let full = "${vm.group}$name"
+    let f = argument(args,1)
+    if kind == "describe" {
+        let previous = vm.group.clone()
+        vm.group = "$full › "
+        defer { vm.group = move previous }
+        return vm.call(f,.Undef,[])?
+    }
+    if !vm.filter.is_empty() && !full.contains(vm.filter) { return .Undef }
+    match (try vm.run_case(f)) {
+        .Ok(_) => {
+            vm.passed += 1
+            std.sys.Stdio.write_out("  ✓ $full\n") catch {
+                e => fail Fault { msg: "stdout: ${e.kind.message()}" }
+            }
+        }
+        .Err(e) if e.kind == "exit" => fail e
+        .Err(e) => {
+            vm.failed += 1
+            std.sys.Stdio.eprintln("  ✗ $full\n    ${e.msg}")
+        }
+    }
+    .Undef
+}
+
+pub fn Machine.check_match(mut vm: Machine, name: str, receiver: Val, args: Vec<Val>) -> Val needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let expect = name.starts_with("expect.")
+    let actual = if expect { vm.get_prop(receiver,"actual") } else { argument(args,0) }
+    let expected = argument(args,if expect { 0 } else { 1 })
+    let neg = expect && vm.get_prop(receiver,"negative").truth()
+    if expect {
+        if vm.get_prop(receiver,"mode") is .Str(mode) {
+            return vm.async_matcher(mode,actual,name,expected,neg)?
+        }
+    }
+    let ok = match name {
+        "assert.fail" => fail Fault {msg:if args.is_empty() { "Failed" } else { vm.display(actual) }}
+        "assert.ifError" => actual is .Null | .Undef
+        "assert.notDeepEqual" | "assert.notDeepStrictEqual" => !vm.deep_equal(actual,expected,0)
+        "assert.doesNotThrow" => (try vm.call(actual,.Undef,[])) is .Ok
+        "assert" | "assert.ok" | "expect.toBeTruthy" => actual.truth()
+        "expect.toBeFalsy" => !actual.truth()
+        "expect.toBeDefined" => !(actual is .Undef)
+        "expect.toBeUndefined" => actual is .Undef
+        "expect.toBeNull" => actual is .Null
+        "expect.toBe" | "assert.equal" | "assert.strictEqual" => actual == expected
+        "assert.notEqual" | "assert.notStrictEqual" => actual != expected
+        "expect.toEqual" | "expect.toStrictEqual" | "assert.deepEqual" | "assert.deepStrictEqual" => vm.deep_equal(actual,expected,0)
+        "expect.toHaveLength" => vm.get_prop(actual, "length") == expected
+        "expect.toContain" => if actual is .Str(s) { s.contains(vm.display(expected)) } else { vm.iter_values(actual)?.contains(expected) }
+        "expect.toBeGreaterThan" => actual.number() > expected.number()
+        "expect.toBeLessThan" => actual.number() < expected.number()
+        "expect.toThrow" | "assert.throws" => match (try vm.call(actual,.Undef,[])) {
+            .Ok(_) => false
+            .Err(e) => expected is .Undef || e.msg.contains(vm.display(expected))
+        }
+        _ => fail Fault { msg: "Unsupported assertion $name" }
+    }
+    if ok == neg {
+        let prefix = if neg { "not " } else { "" }
+        fail Fault { msg: "Assertion failed: ${vm.display(actual)} $prefix$name ${vm.display(expected)}" }
+    }
+    .Undef
+}

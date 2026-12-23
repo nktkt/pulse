@@ -1,0 +1,162 @@
+namespace pulse
+
+test "worker threads load TypeScript files and clone structured data" {
+    provide { Fixture } {
+        std.sys.write_text("double.ts","export function double(x: number) { return x*2 }")?
+        std.sys.write_text("worker.ts",r#"
+            import {parentPort, isMainThread, threadId, workerData} from 'node:worker_threads'
+            import {double} from './double'
+            parentPort.postMessage([threadId,isMainThread,double(workerData.n),workerData.self === workerData,workerData.payload.toString()])
+        "#)?
+        std.sys.write_text("main.ts",r#"
+            import {Worker, isMainThread, threadId, parentPort} from 'worker_threads'
+            console.log(isMainThread, threadId, parentPort)
+            const data = {n: 21, payload: Buffer.from("花子")}
+            data.self = data
+            const w = new Worker('./worker.ts', {workerData:data})
+            data.n = -1
+            w.once('online', () => console.log('online',w.threadId))
+            w.on('message', msg => console.log(msg))
+            w.on('exit', n => console.log('exit', n, w.threadId))
+        "#)?
+        assert dispatch(["main.ts"],0) == 0
+        let log = std.sys.Stdio.Capture.stdout_text()?
+        assert log == "true 0 null\nonline 1\n[1,false,42,true,\"花子\"]\nexit 0 -1\n"
+    }
+}
+
+test "worker threads retain listeners and respond more than once" {
+    provide { Fixture } {
+        std.sys.write_text("main.ts",r#"
+            const { Worker } = require('node:worker_threads')
+            const source = "const {parentPort} = require('worker_threads'); let i = 0; parentPort.on('message', x => { i += x; parentPort.postMessage(i); if (i > 2) parentPort.close(); })"
+            const w = new Worker(source,{eval:true})
+            w.on('message', value => {
+                console.log(value)
+                if (value < 3) w.postMessage(2)
+            })
+            w.on('exit', n => console.log('exit', n))
+            w.postMessage(1)
+        "#)?
+        assert dispatch(["main.ts"],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "1\n3\nexit 0\n"
+    }
+}
+
+test "worker threads run separate heaps in parallel and resolve message promises" {
+    provide { Fixture } {
+        std.sys.write_text("main.ts",r#"
+            import {Worker} from 'node:worker_threads'
+            import {once} from 'node:events'
+            const src = "const {parentPort, threadId, workerData} = require('node:worker_threads'); setTimeout(() => parentPort.postMessage(threadId+workerData),1)"
+            const jobs = [10,20,30].map(n => new Worker(src,{eval:true,workerData:n}))
+            const answers = await Promise.all(jobs.map(w => once(w,'message')))
+            console.log(answers)
+        "#)?
+        assert dispatch(["main.ts"],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "[[11],[22],[33]]\n"
+    }
+}
+
+test "worker threads report exceptions, process exits and termination" {
+    provide { Fixture } {
+        std.sys.write_text("main.ts",r#"
+            const {Worker} = require('worker_threads')
+            const first = new Worker("throw new TypeError('boom')",{eval:true})
+            first.on('error', e => console.log(e.name,e.message))
+            first.on('exit', n => console.log('failed',n))
+            const second = new Worker("process.exit(7)",{eval:true})
+            second.on('exit', n => console.log('stopped',n))
+            const third = new Worker("console.log('unexpected')",{eval:true})
+            third.on('exit', n => console.log('cancelled',n))
+            third.terminate()
+        "#)?
+        assert dispatch(["main.ts"],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "TypeError boom\nfailed 1\nstopped 7\ncancelled 1\n"
+    }
+}
+
+test "worker threads interrupt timers, snapshot messages and reject functions" {
+    provide { Fixture } {
+        std.sys.write_text("worker.ts",r#"
+            const {parentPort} = require('node:worker_threads')
+            parentPort.on('message', m => {
+                const packet = {n:m.value, arg:process.argv[2], label:process.env.LABEL}
+                parentPort.postMessage(packet)
+                packet.n = 0
+                setTimeout(() => parentPort.postMessage('late'),500)
+            })
+        "#)?
+        std.sys.write_text("main.ts",r#"
+            const {Worker} = require('worker_threads')
+            const w = new Worker('./worker.ts', {argv:['one'],env:{LABEL:'example'}})
+            try { w.postMessage(() => 42) } catch (e) { console.log(e.message.includes('DataCloneError')) }
+            const packet = {value:7}
+            w.on('message', m => {
+                console.log(m.n,m.arg,m.label)
+                w.terminate()
+            })
+            w.on('exit', n => console.log(n))
+            w.postMessage(packet)
+            packet.value = 2
+        "#)?
+        assert dispatch(["main.ts"],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "true\n7 one example\n1\n"
+    }
+}
+
+test "worker threads allow parent timers to cancel one busy child without stopping its sibling" {
+    provide {Fixture} {
+        let source = """
+            const {Worker} = require('worker_threads')
+            const cpu = new Worker('let n = 0; while (n < 1000000) n++', {eval:true})
+            const peer = new Worker("const {parentPort} = require('worker_threads'); parentPort.postMessage(42)", {eval:true})
+            cpu.on('exit', code => console.log('cancelled', code))
+            peer.on('message', value => console.log('result', value))
+            peer.on('exit', code => console.log('normal', code))
+            setTimeout(() => { console.log('timer'); cpu.terminate() }, 1)
+            """
+        assert dispatch(["-e",source],0) == 0
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("timer\n")
+        assert output.contains("cancelled 1\n")
+        assert output.contains("result 42\n")
+        assert output.contains("normal 0\n")
+    }
+}
+
+test "worker threads terminate multiple pending awaits and retain messages queued by parent timers" {
+    provide {Fixture} {
+        let source = """
+            const {Worker} = require('worker_threads')
+            const waiting = 'await Pulse.sleep(1500)'
+            const left = new Worker(waiting, {eval:true})
+            const right = new Worker(waiting, {eval:true})
+            const peer = new Worker("const {parentPort} = require('worker_threads'); parentPort.once('message', x => parentPort.postMessage(x + 1))", {eval:true})
+            left.on('exit', code => console.log('left', code))
+            right.on('exit', code => console.log('right', code))
+            peer.on('message', value => console.log('answer', value))
+            setTimeout(() => { peer.postMessage(41); left.terminate() }, 1)
+            setTimeout(() => right.terminate(), 2)
+            """
+        assert dispatch(["-e",source],0) == 0
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("left 1\n")
+        assert output.contains("right 1\n")
+        assert output.contains("answer 42\n")
+    }
+}
+
+test "worker threads clean up the batch if a parent timer throws" {
+    provide {Fixture} {
+        let source = """
+            const {Worker} = require('worker_threads')
+            const waiting = 'await Pulse.sleep(1500)'
+            new Worker(waiting,{eval:true})
+            new Worker(waiting,{eval:true})
+            setTimeout(() => { throw new Error('parent stopped') }, 1)
+            """
+        assert dispatch(["-e",source],0) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("parent stopped")
+    }
+}

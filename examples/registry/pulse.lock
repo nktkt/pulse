@@ -1,0 +1,55 @@
+{
+  "pulse": 1,
+  "packages": {
+    "is-number": {
+      "source": "npm:7.0.0",
+      "version": "7.0.0",
+      "dev": false,
+      "store": "865fab65cf75f1a059d305c208907c5d4271d40d0ba87cef7770fbc419d910aa"
+    },
+    "is-odd": {
+      "source": "npm:3.0.1",
+      "version": "3.0.1",
+      "dev": false,
+      "store": "865fab65cf75f1a059d305c208907c5d4271d40d0ba87cef7770fbc419d910aa"
+    },
+    "left-pad": {
+      "source": "npm:1.3.0",
+      "version": "1.3.0",
+      "dev": false,
+      "store": "865fab65cf75f1a059d305c208907c5d4271d40d0ba87cef7770fbc419d910aa"
+    }
+  },
+  "registry": {
+    "is-number@7.0.0": {
+      "name": "is-number",
+      "version": "7.0.0",
+      "tarball": "https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz",
+      "integrity": "sha512-41Cifkg6e8TylSpdtTpeLVMqvSBEVzTttHvERD741+pnZ8ANv0004MRL43QKPDlK9cGvNp6NZWZUBlbGXYxxng==",
+      "dependencies": {}
+    },
+    "is-odd@3.0.1": {
+      "name": "is-odd",
+      "version": "3.0.1",
+      "tarball": "https://registry.npmjs.org/is-odd/-/is-odd-3.0.1.tgz",
+      "integrity": "sha512-CQpnWPrDwmP1+SMHXZhtLtJv90yiyVfluGsX5iNCVkrhQtU3TQHsUWPG9wkdk9Lgd5yNpAg9jQEo90CBaXgWMA==",
+      "dependencies": {
+        "is-number": "6.0.0"
+      }
+    },
+    "is-number@6.0.0": {
+      "name": "is-number",
+      "version": "6.0.0",
+      "tarball": "https://registry.npmjs.org/is-number/-/is-number-6.0.0.tgz",
+      "integrity": "sha512-Wu1VHeILBK8KAWJUAiSZQX94GmOE45Rg6/538fKwiloUu21KncEkYGPqob2oSZ5mUT73vLGrHQjKw3KMPwfDzg==",
+      "dependencies": {}
+    },
+    "left-pad@1.3.0": {
+      "name": "left-pad",
+      "version": "1.3.0",
+      "tarball": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+      "integrity": "sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA==",
+      "dependencies": {}
+    }
+  }
+}

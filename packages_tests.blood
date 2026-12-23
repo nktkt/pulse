@@ -1,0 +1,104 @@
+namespace pulse
+
+test "local package paths roundtrip from a scoped manifest" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("vendor/math")?
+        std.sys.write_text("vendor/math/package.json", r#"{"name":"@demo/math","version":"2.2.0"}"#)?
+        let (name, pkg) = pkg_local(pkg_source("./vendor/math")?, true)?
+        assert name == "@demo/math"
+        assert pkg_target(name, pkg) == "../../vendor/math"
+        let lock = pkg_lock()?
+        lock.packages.insert(name.clone(), pkg.clone())
+        std.sys.write_text("pulse.lock", std.json.encode(lock))?
+        assert pkg_lock()?.packages.get(name)? == pkg
+    }
+}
+
+test "install and remove preserve the manifest and package sources" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Registry.Offline } {
+        std.sys.Fs.make_dir_all("vendor/lib")?
+        std.sys.write_text("vendor/lib/package.json", r#"{"name":"lib","version":"2.2.0"}"#)?
+        std.sys.write_text("package.json", r#"{"other":{"odd":[true,1,null]},"scripts":{"start":"pulse index.ts"}}"#)?
+        assert package_command("add", ["-D", "./vendor/lib"]) == 0
+        assert std.sys.Fs.read_link("node_modules/lib")? == "../vendor/lib"
+        assert pkg_table(pkg_read("package.json")?, "devDependencies")?.get("lib")? == "file:vendor/lib"
+        assert pkg_table(pkg_read("package.json")?, "scripts")?.get("start")? == "pulse index.ts"
+        assert package_command("install", []) == 0
+        assert package_command("remove", ["lib"]) == 0
+        assert !std.sys.Fs.exists("node_modules/lib")?
+        assert std.sys.Fs.exists("vendor/lib/package.json")?
+    }
+}
+
+test "frozen local installs recreate missing links and reject version changes" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Registry.Offline } {
+        std.sys.Fs.make_dir_all("local")?
+        std.sys.write_text("local/package.json", r#"{"name":"@team/lib","version":"1.0.0"}"#)?
+        std.sys.write_text("package.json", r#"{"dependencies":{"@team/lib":"file:local"}}"#)?
+        assert package_command("ci", []) == 1
+        assert !std.sys.Fs.exists("pulse.lock")?
+        assert package_command("i", []) == 0
+        std.sys.Fs.remove("node_modules/@team/lib")?
+        assert package_command("ci", []) == 0
+        assert std.sys.Fs.read_link("node_modules/@team/lib")? == "../../local"
+        std.sys.write_text("local/package.json", r#"{"name":"@team/lib","version":"2.0.0"}"#)?
+        assert package_command("install", ["--frozen-lockfile"]) == 1
+        assert pkg_lock()?.packages.get("@team/lib")?.version == "1.0.0"
+    }
+}
+
+test "package operations never replace unowned files, links or invalid locks" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Registry.Offline } {
+        std.sys.Fs.make_dir_all("local")?
+        std.sys.write_text("local/package.json", r#"{"name":"lib"}"#)?
+        assert package_command("add", ["lib@1.0.0"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Unexpected network access")
+        std.sys.Fs.make_dir_all("node_modules")?
+        std.sys.write_text("node_modules/lib", "original")?
+        assert package_command("add", ["./local"]) == 1
+        assert !std.sys.Fs.exists("package.json")?
+        assert std.sys.Fs.read_text("node_modules/lib")? == "original"
+        std.sys.Fs.remove("node_modules/lib")?
+        std.sys.write_text("pulse.lock", "original")?
+        assert package_command("add", ["./local"]) == 1
+        assert std.sys.Fs.read_text("pulse.lock")? == "original"
+        std.sys.Fs.remove("pulse.lock")?
+        assert package_command("add", ["./local"]) == 0
+        std.sys.Fs.remove("node_modules/lib")?
+        std.sys.Fs.symlink("../user", "node_modules/lib")?
+        assert package_command("remove", ["lib"]) == 1
+        assert std.sys.Fs.read_link("node_modules/lib")? == "../user"
+    }
+}
+
+test "local tools use declared bin paths within installed packages" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Registry.Offline } {
+        std.sys.Fs.make_dir_all("tool")?
+        std.sys.write_text("tool/package.json", r#"{"name":"hello","bin":{"greet":"./cli.ts","invalid":"../other.ts"}}"#)?
+        std.sys.write_text("tool/cli.ts", "console.log('hi')")?
+        std.sys.write_text("other.ts", "ignored")?
+        assert package_command("add", ["file:tool"]) == 0
+        let .Ok(path) = local_bin("greet") else { assert false; return }
+        assert path == std.sys.Fs.resolve("tool/cli.ts")?
+        assert local_bin("invalid") is .Err
+        assert local_bin("unknown") is .Err
+        std.sys.write_text("tool/package.json", r#"{"name":"hello","bin":"cli.ts"}"#)?
+        assert local_bin("hello") is .Ok
+    }
+}
+
+test "reject directory escapes and link parents before creating package files" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Registry.Offline } {
+        std.sys.Fs.make_dir_all("lib")?
+        std.sys.Fs.make_dir_all("elsewhere")?
+        std.sys.write_text("lib/package.json", r#"{"name":"../other"}"#)?
+        assert package_command("add", ["./lib"]) == 1
+        assert !std.sys.Fs.exists("package.json")?
+        std.sys.write_text("lib/package.json", r#"{"name":"@org/tool"}"#)?
+        std.sys.Fs.make_dir_all("node_modules")?
+        std.sys.Fs.symlink("../elsewhere", "node_modules/@org")?
+        assert package_command("add", ["./lib"]) == 1
+        assert !std.sys.Fs.exists("elsewhere/tool")?
+        assert !std.sys.Fs.exists("pulse.lock")?
+    }
+}

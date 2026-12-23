@@ -1,0 +1,165 @@
+namespace pulse
+
+pub fn input_text(path: str) -> Result<str,str> needs { std.sys.Fs, std.sys.Stdio } {
+    if path == "-" {
+        let bytes = std.bytes.Bytes.new()
+        while (std.sys.Stdio.read_in(mut bytes) ?? return .Err("Could not read stdin")) > 0 {}
+        return .Ok(bytes.to_str() ?? return .Err("Expected UTF-8 on stdin"))
+    }
+    let source: Option<str> = try std.sys.Fs.read_text(path)
+    if source is .Some(s) { return .Ok(move s) }
+    .Err("Cannot read '$path' as a UTF-8 source file")
+}
+
+priv fn run_source(path: str, src: str, extra: Vec<str>, filter: str, mut files: Vec<str>) -> Report
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks, std.sys.Net, std.sys.Process } {
+    let tree = match parse_js(src) {
+        .Ok(t) => t
+        .Err(msg) => return Report { code: problem("$path: $msg") }
+    }
+    let modules = for n in tree.children {
+        if n.kind is "import" | "export" | "exports" | "default" { break true }
+    } else { false }
+    if !modules && !has_cjs(tree) {
+        files.push(path.clone())
+        return evaluate(tree, path, extra, filter)
+    }
+    let program = match load_program(path,src,false) {
+        .Ok(p) => p
+        .Err(msg) => return Report { code: problem(msg) }
+    }
+    append_args(mut files,program.files,0)
+    match parse_js(program.code) {
+        .Ok(root) => evaluate(root,path,extra,filter)
+        .Err(msg) => Report { code: problem("$path (bundle): $msg") }
+    }
+}
+
+priv fn run_file(path: str, extra: Vec<str>, watch: bool) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks, std.sys.Net, std.sys.Process } {
+    if watch && path == "-" { return problem("Cannot watch stdin") }
+    let previous: Vec<str> = [path.clone()]
+    loop {
+        let files: Vec<str> = []
+        let status = match input_text(path) {
+            .Err(msg) => problem(msg)
+            .Ok(src) => run_source(path,src,extra,"",mut files).code
+        }
+        if !watch { return status }
+        if !files.is_empty() { previous = move files }
+        std.sys.Stdio.eprintln("Watching $path and its imports. Press Ctrl+C to stop.")
+        wait_for_edit(previous)
+    }
+}
+
+pub fn run_entry(args: Vec<str>, depth: u64) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks, std.sys.Net, std.sys.Process, Registry } {
+    if args.is_empty() {
+        let scripts = match read_scripts() {
+            .Ok(s) => s
+            .Err(msg) => return problem(msg)
+        }
+        if scripts.is_empty() { return print_line("No scripts. Try pulse init.") }
+        for (name, command) in scripts.entries() {
+            let _ = print_line("  $name  $command")
+        }
+        return 0
+    }
+    let watch = args[0] == "--watch"
+    let index: u64 = if watch { 1 } else { 0 }
+    if args.len() <= index { return problem("Usage: pulse --watch <file>") }
+    let name = args[index]
+    let eval = name is "-e" | "--eval"
+    if eval && (watch || args.len() < 2) { return problem("Usage: pulse -e <code> [args...]") }
+    let first = index + (if eval { 2 } else { 1 })
+    let skip = first < args.len() && args[first] == "--"
+    let extra = args.slice(if skip { first + 1 } else { first }, args.len())
+    if eval {
+        let files: Vec<str> = []
+        return run_source("./[eval].js",args[1],extra,"",mut files).code
+    }
+    if name.starts_with("-") && name != "-" { return problem("Unknown option '$name'. See pulse --help.") }
+    let resolved = std.sys.Fs.resolve(name) ?? name.clone()
+    if name == "-" { return run_file(name,extra,watch) }
+    if (try std.sys.Fs.stat(resolved)) is .Ok(info) {
+        if info.kind is .File { return run_file(name,extra,watch) }
+    }
+    let scripts = match read_scripts() {
+        .Ok(s) => s
+        .Err(msg) => return problem(msg)
+    }
+    let .Some(script) = scripts.lookup(name) else { return problem("No file or script named '$name'") }
+    if watch { return problem("Use --watch with a file.") }
+    match script_args(script, extra) {
+        .Ok(words) => dispatch(words,depth + 1)
+        .Err(msg) => problem("$name: $msg")
+    }
+}
+
+pub fn run_tool(args: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks, std.sys.Net, std.sys.Process } {
+    if args.is_empty() { return problem("Usage: pulse x <local-tool> [args...]") }
+    match local_bin(args[0]) {
+        .Ok(path) => run_file(path,args.slice(1,args.len()),false)
+        .Err(msg) => problem(msg)
+    }
+}
+
+pub fn run_tests(args: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks, std.sys.Net, std.sys.Process } {
+    let targets: Vec<str> = []
+    let filter = ""
+    let watch = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        match arg {
+            "--watch" => watch = true
+            "-t" | "--test-name-pattern" => {
+                if i == args.len() { return problem("Missing test name after $arg") }
+                filter = args[i].clone()
+                i += 1
+            }
+            "--" => { append_args(mut targets,args,i); break }
+            _ if arg.starts_with("-") => return problem("Unknown test option '$arg'")
+            _ => targets.push(arg.clone())
+        }
+    }
+    let previous: Vec<str> = []
+    loop {
+        let files = match discover_tests(targets) {
+            .Ok(items) => items
+            .Err(msg) => return problem(msg)
+        }
+        if files.is_empty() { return problem("No matching test files") }
+        let watched = files.clone()
+        let pass: u64 = 0
+        let failed: u64 = 0
+        let errors: u64 = 0
+        for path in files {
+            let _ = print_line(path)
+            let result = match input_text(path) {
+                .Ok(src) => run_source(path,src,[],filter,mut watched)
+                .Err(msg) => Report { code: problem(msg) }
+            }
+            pass += result.passed
+            failed += result.failed
+            if result.code != 0 && result.failed == 0 { errors += 1 }
+        }
+        let _ = print_line("\n$pass passed, $failed failed, $errors file errors")
+        if !watch {
+            if failed + errors > 0 { return 1 }
+            if pass == 0 { return problem("No tests matched") }
+            return 0
+        }
+        std.sys.Stdio.eprintln("Watching tests. Press Ctrl+C to stop.")
+        if errors > 0 { append_args(mut watched,previous,0) }
+        let unique = Set.new<str>()
+        previous.clear()
+        for path in watched {
+            if unique.insert(path.clone()) { previous.push(path.clone()) }
+        }
+        wait_for_edit(previous)
+    }
+}

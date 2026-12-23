@@ -1,0 +1,371 @@
+namespace pulse
+
+// Every slice has its own window onto one backing allocation. Buffer.from()
+// copies while slice(), subarray() and indexed writes share the original data.
+@derive(Copy)
+pub struct BufferView {
+    slot: u64 = 0
+    start: u64 = 0
+    len: u64 = 0
+}
+
+priv const MAX_BUFFER: u64 = 67108864
+
+priv fn buffer_encoding(name: str) -> str {
+    match std.text.ascii_lower_str(name) {
+        "" | "utf8" | "utf-8" => "utf8"
+        "ucs2" | "ucs-2" | "utf16le" | "utf-16le" => "utf16le"
+        "binary" | "latin1" => "latin1"
+        "hex" => "hex"
+        "ascii" => "ascii"
+        "base64" => "base64"
+        "base64url" => "base64url"
+        _ => "unknown"
+    }
+}
+
+pub fn buffer_encode(text: str, encoding: str) -> Vec<u8> fails { Fault } {
+    let out: Vec<u8> = []
+    let codec = buffer_encoding(encoding)
+    match codec {
+        "utf8" => return std.bytes.of_str(text)
+        "hex" => {
+            for i in 0..(text.len()/2) {
+                let .Some(hi) = std.enc.hex_nibble(text.byte(i*2)) else { break }
+                let .Some(lo) = std.enc.hex_nibble(text.byte(i*2+1)) else { break }
+                out.push(hi*16 + lo)
+            }
+        }
+        "base64" | "base64url" => {
+            for i in 0..text.len() {
+                let b = text.byte(i)
+                if b == '=' { break }
+                if std.text.is_ascii_alnum(b) || b == '+' || b == '/' { out.push(b) }
+                else if b == '-' { out.push('+') }
+                else if b == '_' { out.push('/') }
+            }
+            if out.len() % 4 == 1 { out.truncate(out.len()-1) }
+            return std.enc.base64_decode_vec_with(out,.Standard,.Lenient) ?? fail Fault {msg:"Invalid base64"}
+        }
+        "utf16le" | "latin1" | "ascii" => {
+            for unit in std.utf16.utf8_to_utf16(text) {
+                out.push((unit & 255).to_u8())
+                if codec == "utf16le" { out.push((unit >> 8).to_u8()) }
+            }
+        }
+        _ => fail Fault {msg:"Unknown encoding: $encoding"}
+    }
+    out
+}
+
+pub fn buffer_decode(bytes: [u8], encoding: str) -> str fails { Fault } {
+    let codec = buffer_encoding(encoding)
+    match codec {
+        "utf8" => std.text.from_utf8_lossy(bytes)
+        "hex" => std.enc.hex_str(bytes)
+        "base64" => std.enc.base64_str(bytes,.Standard)
+        "base64url" => std.enc.base64_str(bytes,.UrlNoPad)
+        "utf16le" => {
+            let units: Vec<u16> = []
+            for i in 0..(bytes.len()/2) {
+                units.push(bytes[i*2].to_u16() + bytes[i*2+1].to_u16()*256)
+            }
+            std.utf16.utf16_to_utf8_lossy(units)
+        }
+        "ascii" | "latin1" => {
+            let text = ""
+            let mask: u8 = if codec == "ascii" { 127 } else { 255 }
+            for b in bytes { std.text.push_char(mut text,std.text.Char((b & mask).to_u32())) }
+            text
+        }
+        _ => fail Fault {msg:"Unknown encoding: $encoding"}
+    }
+}
+
+pub fn Machine.make_buffer(mut vm: Machine, move bytes: Vec<u8>) -> Val {
+    let buffer = BufferView {slot:vm.buffers.len(),len:bytes.len()}
+    vm.buffers.push(move bytes)
+    vm.alloc(Cell {tag:"buffer",buffer})
+}
+
+priv fn Machine.buffer_view(vm: Machine, value: Val) -> Option<BufferView> {
+    if value is .Obj(i) {
+        if vm.heap[i].tag == "buffer" { return .Some(vm.heap[i].buffer) }
+    }
+    .None
+}
+
+pub fn Machine.buffer_bytes(vm: Machine, value: Val) -> Option<Vec<u8>> {
+    let v = vm.buffer_view(value)?
+    .Some(vm.buffers[v.slot].slice(v.start,v.start + v.len))
+}
+
+pub fn Machine.buffer_json(vm: Machine, value: Val) -> str {
+    let bytes = vm.buffer_bytes(value) ?? []
+    "{\"type\":\"Buffer\",\"data\":${std.json.encode(bytes)}}"
+}
+
+priv fn byte_value(v: Val) -> u8 {
+    let n = v.number()
+    if !n.is_finite() { return 0 }
+    n.trunc().rem_euclid(256.0).to_u8()
+}
+
+pub fn Machine.set_buffer_byte(mut vm: Machine, cell: u64, key: str, value: Val) -> bool {
+    if key is "length" | "byteLength" | "byteOffset" { return true }
+    let n = std.num.parse_u64(key) ?? return false
+    let v = vm.heap[cell].buffer
+    if n < v.len { vm.buffers[v.slot][v.start+n] = byte_value(value) }
+    true
+}
+
+priv fn numeric_method(name: str) -> bool {
+    let suffix = if name.starts_with("read") { name[4..] }
+        else if name.starts_with("write") { name[5..] } else { return false }
+    match suffix {
+        "Int8" | "UInt8" | "Uint8" | "UInt16BE" | "UInt16LE" | "UInt32BE" | "UInt32LE" |
+        "Uint16BE" | "Uint16LE" | "Uint32BE" | "Uint32LE" | "Int16BE" | "Int16LE" |
+        "Int32BE" | "Int32LE" => true
+        _ => false
+    }
+}
+
+pub fn buffer_prop(vm: Machine, cell: u64, key: str) -> Option<Val> {
+    let v = vm.heap[cell].buffer
+    match key {
+        "length" | "byteLength" => .Some(.Num(v.len.to_f64()))
+        "byteOffset" => .Some(.Num(v.start.to_f64()))
+        "constructor" => .Some(.Native("Buffer"))
+        "toString" | "toJSON" | "slice" | "subarray" | "at" | "equals" | "compare" |
+        "write" | "copy" | "fill" | "includes" | "indexOf" => .Some(.Native("Buffer.prototype.$key"))
+        _ if numeric_method(key) => .Some(.Native("Buffer.prototype.$key"))
+        _ => {
+            let n = std.num.parse_u64(key) ?? return .None
+            if n >= v.len { return .Some(.Undef) }
+            .Some(.Num(vm.buffers[v.slot][v.start+n].to_f64()))
+        }
+    }
+}
+
+priv fn offset(v: Val, length: u64, fallback: u64, relative: bool = false) -> u64 {
+    if v is .Undef { return fallback }
+    let n = v.number().to_i32_sat().to_i64()
+    if n < 0 && relative { return std.num.max(length.to_i64()+n,0).to_u64() }
+    std.num.clamp(n,0,length.to_i64()).to_u64()
+}
+
+priv fn checked_size(value: Val) -> u64 fails {Fault} {
+    let n = value.number()
+    if !(value is .Num(_)) || !n.is_finite() || n < 0.0 || n > MAX_BUFFER.to_f64() {
+        fail Fault { msg:"Invalid buffer size (limit 64 MiB)" }
+    }
+    n.trunc().to_u64()
+}
+
+priv fn codec_name(value: Val) -> str {
+    if value is .Str(s) { return s.clone() }
+    "utf8"
+}
+
+priv fn Machine.buffer_source(vm: Machine, value: Val, encoding: Val) -> Vec<u8> fails {Fault} {
+    if value is .Str(s) { return buffer_encode(s,codec_name(encoding))? }
+    if vm.buffer_bytes(value) is .Some(bytes) { return bytes }
+    if value is .Obj(i) {
+        if vm.heap[i].tag == "array" {
+            let data: Vec<u8> = []
+            for item in vm.heap[i].items { data.push(byte_value(item)) }
+            return data
+        }
+        if vm.get_prop(value,"type") == .Str("Buffer") {
+            let items = vm.get_prop(value,"data")
+            if items is .Obj(j) && vm.heap[j].tag == "array" {
+                return vm.buffer_source(items,encoding)?
+            }
+        }
+    }
+    fail Fault {msg:"Expected a string, byte array or Buffer"}
+}
+
+priv fn compare_bytes(a: [u8], b: [u8]) -> Val {
+    for i in 0..std.num.min(a.len(),b.len()) {
+        if a[i] != b[i] { return .Num(if a[i] < b[i] { -1.0 } else { 1.0 }) }
+    }
+    if a.len() == b.len() { return .Num(0.0) }
+    .Num(if a.len() < b.len() { -1.0 } else { 1.0 })
+}
+
+priv fn Machine.integer_io(mut vm: Machine, op: str, v: BufferView, a: Val, b: Val) -> Val fails {Fault} {
+    let writing = op.starts_with("write")
+    let signed = !op.contains("U")
+    let width: u64 = if op.ends_with("8") { 1 } else if op.contains("16") { 2 } else { 4 }
+    let index = if writing { b } else { a }
+    let number = if index is .Undef { 0.0 } else { index.number() }
+    if !number.is_finite() || number != number.trunc() || number < 0.0 || number + width.to_f64() > v.len.to_f64() {
+        fail Fault {msg:"Buffer offset out of range"}
+    }
+    let at = number.to_u64()
+    let base = 1u64 << (width*8)
+    let n: u64 = 0
+    if writing {
+        let value = a.number().trunc()
+        let low = if signed { -base.to_f64()/2.0 } else { 0.0 }
+        if !value.is_finite() || value < low || value >= low + base.to_f64() {
+            fail Fault {msg:"Buffer integer out of range"}
+        }
+        n = value.rem_euclid(base.to_f64()).to_u64()
+    }
+    for k in 0..width {
+        let i = v.start + at + (if op.ends_with("BE") { width-1-k } else { k })
+        if writing { vm.buffers[v.slot][i] = ((n >> (8*k)) & 255).to_u8() }
+        else { n |= vm.buffers[v.slot][i].to_u64() << (8*k) }
+    }
+    if writing { return .Num((at+width).to_f64()) }
+    if signed && n >= base/2 { return .Num(n.to_f64()-base.to_f64()) }
+    .Num(n.to_f64())
+}
+
+priv fn Machine.fill_bytes(mut vm: Machine, view_: BufferView, a: Val, encoding: Val, start: u64, end: u64)
+    fails { Fault } {
+    let pattern: Vec<u8> = if a is .Num(_) | .Undef { [byte_value(a)] }
+        else { vm.buffer_source(a,encoding)? }
+    if start >= end { return }
+    for i in start..end {
+        vm.buffers[view_.slot][view_.start+i] = if pattern.is_empty() { 0 } else { pattern[(i-start)%pattern.len()] }
+    }
+}
+
+pub fn Machine.buffer_op(mut vm: Machine, name: str, receiver: Val, args: Vec<Val>) -> Val fails {Fault} {
+    let a = argument(args,0)
+    let b = argument(args,1)
+    let c = argument(args,2)
+    let d = argument(args,3)
+    match name {
+        "Buffer.isBuffer" => return .Bool(vm.buffer_view(a).is_some())
+        "Buffer.isEncoding" => return .Bool(a is .Str(s) && !s.is_empty() && buffer_encoding(s) != "unknown")
+        "Buffer.byteLength" => {
+            if vm.buffer_view(a) is .Some(v) { return .Num(v.len.to_f64()) }
+            return .Num(vm.buffer_source(a,b)?.len().to_f64())
+        }
+        "Buffer.compare" => {
+            let x = vm.buffer_bytes(a) ?? fail Fault {msg:"Expected Buffer"}
+            let y = vm.buffer_bytes(b) ?? fail Fault {msg:"Expected Buffer"}
+            return compare_bytes(x,y)
+        }
+        "Buffer.concat" => {
+            let parts = vm.iter_values(a)?
+            let size: u64 = 0
+            for part in parts {
+                let x = vm.buffer_view(part) ?? fail Fault {msg:"Expected an array of Buffers"}
+                size += x.len
+            }
+            if !(b is .Undef) { size = checked_size(b)? }
+            if size > MAX_BUFFER { fail Fault {msg:"Buffer limit exceeded"} }
+            let bytes = Vec.filled<u8>(size,0)
+            let i: u64 = 0
+            for part in parts {
+                let x = vm.buffer_view(part) ?? fail Fault {msg:"Expected Buffer"}
+                for k in 0..std.num.min(x.len,size-i) {
+                    bytes[i] = vm.buffers[x.slot][x.start+k]
+                    i += 1
+                }
+            }
+            return vm.make_buffer(move bytes)
+        }
+        "Buffer.from" | "Buffer" if !(a is .Num(_)) => return vm.make_buffer(vm.buffer_source(a,b)?)
+        "Buffer" | "Buffer.alloc" | "Buffer.allocUnsafe" | "Buffer.allocUnsafeSlow" => {
+            let size = checked_size(a)?
+            let value = vm.make_buffer(Vec.filled<u8>(size,0))
+            if !(b is .Undef) {
+                let v = vm.buffer_view(value) ?? fail Fault {msg:"Expected buffer"}
+                vm.fill_bytes(v,b,c,0,size)?
+            }
+            return value
+        }
+        _ => {}
+    }
+    if !name.starts_with("Buffer.prototype.") { fail Fault {msg:"Unknown Buffer API $name"} }
+    let v = vm.buffer_view(receiver) ?? fail Fault {msg:"Expected a Buffer receiver for $name"}
+    let op = name["Buffer.prototype.".len()..]
+    match op {
+        "toString" => {
+            let start = offset(b,v.len,0)
+            let end = std.num.max(start,offset(c,v.len,v.len))
+            let bytes = vm.buffers[v.slot].view_of()
+            .Str(buffer_decode(bytes[v.start+start..v.start+end],codec_name(a))?)
+        }
+        "toJSON" => {
+            let values = vm.buffer_items(receiver)
+            let obj = Cell {}
+            obj.fields.insert("type",.Str("Buffer"))
+            obj.fields.insert("data",vm.array(move values))
+            vm.alloc(move obj)
+        }
+        "at" => {
+            let n = a.number().to_i32_sat().to_i64()
+            if n < -v.len.to_i64() || n >= v.len.to_i64() { return .Undef }
+            .Num(vm.buffers[v.slot][v.start+offset(a,v.len,0,true)].to_f64())
+        }
+        "slice" | "subarray" => {
+            let start = offset(a,v.len,0,true)
+            let end = std.num.max(start,offset(b,v.len,v.len,true))
+            vm.alloc(Cell {tag:"buffer",buffer:BufferView {slot:v.slot,start:v.start+start,len:end-start}})
+        }
+        "compare" | "equals" => {
+            let x = vm.buffer_bytes(receiver) ?? []
+            let y = vm.buffer_bytes(a) ?? fail Fault {msg:"Expected Buffer"}
+            if op == "equals" { .Bool(x == y) } else { compare_bytes(x,y) }
+        }
+        "fill" => {
+            let encoding = if b is .Str(_) { b } else if c is .Str(_) { c } else { d }
+            let end = if c is .Str(_) { v.len } else { offset(c,v.len,v.len) }
+            vm.fill_bytes(v,a,encoding,offset(b,v.len,0),end)?
+            receiver.clone()
+        }
+        "write" => {
+            let encoding = if b is .Str(_) { b } else if c is .Str(_) { c } else { d }
+            let data = vm.buffer_source(a,encoding)?
+            let start = if b is .Str(_) { 0 } else { offset(b,v.len,0) }
+            let limit = if c is .Num(_) { offset(c,v.len-start,v.len-start) } else { v.len-start }
+            let count = std.num.min(limit,data.len())
+            if buffer_encoding(codec_name(encoding)) == "utf8" && a is .Str(s) {
+                count = s.floor_char_boundary(count)
+            }
+            for k in 0..count { vm.buffers[v.slot][v.start+start+k] = data[k] }
+            .Num(count.to_f64())
+        }
+        "copy" => {
+            let dest = vm.buffer_view(a) ?? fail Fault {msg:"Expected Buffer destination"}
+            let target = offset(b,dest.len,0)
+            let start = offset(c,v.len,0)
+            let end = std.num.max(start,offset(d,v.len,v.len))
+            let count = std.num.min(dest.len-target,end-start)
+            let data = vm.buffers[v.slot].slice(v.start+start,v.start+start+count)
+            for k in 0..count { vm.buffers[dest.slot][dest.start+target+k] = data[k] }
+            .Num(count.to_f64())
+        }
+        "includes" | "indexOf" => {
+            let encoding = if b is .Str(_) { b } else { c }
+            let needle: Vec<u8> = if a is .Num(_) { [byte_value(a)] } else { vm.buffer_source(a,encoding)? }
+            let start = if b is .Str(_) { 0 } else { offset(b,v.len,0,true) }
+            let index = -1.0
+            for pos in start..=v.len {
+                if needle.len() > v.len-pos { break }
+                let found = for k in 0..needle.len() {
+                    if vm.buffers[v.slot][v.start+pos+k] != needle[k] { break false }
+                } else { true }
+                if found { index = pos.to_f64(); break }
+            }
+            if op == "includes" { .Bool(index >= 0.0) } else { .Num(index) }
+        }
+        _ if numeric_method(op) => vm.integer_io(op,v,a,b)?
+        _ => fail Fault {msg:"Unsupported Buffer API: $name"}
+    }
+}
+
+pub fn Machine.buffer_items(vm: Machine, value: Val) -> Vec<Val> {
+    let values: Vec<Val> = []
+    if vm.buffer_bytes(value) is .Some(data) {
+        for n in data { values.push(.Num(n.to_f64())) }
+    }
+    values
+}

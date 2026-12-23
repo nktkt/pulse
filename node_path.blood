@@ -1,0 +1,150 @@
+namespace pulse
+
+// All path operations use POSIX syntax. Only resolve and relative consult
+// the working directory. Neither follows symlinks in its operands.
+pub fn fs_prop(_vm: Machine, target: Val, key: str) -> Option<Val> {
+    let .Native(name) = target else { return .None }
+    if name is "path" | "path.posix" {
+        return match key {
+            "sep" => .Some(.Str("/"))
+            "delimiter" => .Some(.Str(":"))
+            "posix" => .Some(.Native("path.posix"))
+            _ => .None
+        }
+    }
+    if name is "fs" | "fs.constants" | "fs.promises.constants" {
+        return match key {
+            "F_OK" => .Some(.Num(0.0))
+            "X_OK" | "COPYFILE_EXCL" => .Some(.Num(1.0))
+            "W_OK" => .Some(.Num(2.0))
+            "R_OK" => .Some(.Num(4.0))
+            _ => .None
+        }
+    }
+    if key == "native" && (name is "fs.realpath" | "fs.realpathSync") { return .Some(target.clone()) }
+    .None
+}
+
+priv fn path_str(value: Val) -> str fails { Fault } {
+    let .Str(s) = value else { fail Fault {msg:"TypeError: path must be a string"} }
+    s.clone()
+}
+
+priv fn path_normal(path: str) -> str {
+    let result = std.path.normalize(path)
+    if result != "/" && path.ends_with("/") { result.push("/") }
+    result
+}
+
+priv fn path_resolve(parts: Vec<Val>) -> str needs { std.sys.Fs } fails { Fault } {
+    let result = ""
+    for part in parts {
+        let item = path_str(part)?
+        if item.is_empty() { continue }
+        if item.starts_with("/") { result = move item }
+        else {
+            if !result.is_empty() { result.push("/") }
+            result.push(item)
+        }
+    }
+    if !result.starts_with("/") {
+        let cwd = std.sys.Fs.resolve(".") ?? fail Fault {msg:"Cannot resolve working directory"}
+        result = "$cwd/$result"
+    }
+    std.path.normalize(result)
+}
+
+priv fn path_pieces(path: str) -> (str,str) {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    if end == 0 { return (if path.starts_with("/") { "/" } else { "" }, "") }
+    let start = end
+    while start > 0 && path.byte(start - 1) != '/' { start -= 1 }
+    let directory = if start == 0 { "" } else if start == 1 { "/" } else { path[..start-1].clone() }
+    (move directory, path[start..end].clone())
+}
+
+priv fn path_extension(base: str) -> str {
+    if base == ".." { return "" }
+    let i = base.len()
+    while i > 1 {
+        i -= 1
+        if base.byte(i) == '.' { return base[i..].clone() }
+    }
+    ""
+}
+
+priv fn path_field(vm: Machine, arg: Val, key: str) -> str {
+    let value = vm.get_prop(arg,key)
+    if value is .Str(text) { return text.clone() }
+    ""
+}
+
+priv fn path_format(vm: Machine, arg: Val) -> str fails { Fault } {
+    if !(arg is .Obj(_)) { fail Fault {msg:"TypeError: path.format expects an object"} }
+    let root = path_field(vm,arg,"root")
+    let dir = path_field(vm,arg,"dir")
+    if dir.is_empty() { dir = root.clone() }
+    let base = path_field(vm,arg,"base")
+    if base.is_empty() {
+        base = path_field(vm,arg,"name")
+        let ext = path_field(vm,arg,"ext")
+        if !ext.is_empty() && !ext.starts_with(".") { base.push(".") }
+        base.push(ext)
+    }
+    if dir.is_empty() || dir == root { "$dir$base" } else { "$dir/$base" }
+}
+
+pub fn Machine.posix_path(mut vm: Machine, op: str, args: Vec<Val>) -> Val
+    needs { std.sys.Fs } fails { Fault } {
+    let first = argument(args,0)
+    match op {
+        "format" => return .Str(path_format(vm, first)?)
+        "resolve" => return .Str(path_resolve(args)?)
+        "toNamespacedPath" => return first
+        "join" => {
+            let pieces: Vec<str> = []
+            for arg in args {
+                let part = path_str(arg)?
+                if !part.is_empty() { pieces.push(move part) }
+            }
+            return .Str(path_normal(std.text.join(pieces,"/")))
+        }
+        "relative" => {
+            let from = path_resolve([move first])?
+            let to = path_resolve([argument(args,1)])?
+            return .Str(if from == to { "" } else { std.path.relative(from,to) })
+        }
+        _ => {}
+    }
+    let path = path_str(first)?
+    let (dir,base) = path_pieces(path)
+    let ext = path_extension(base)
+    match op {
+        "normalize" => .Str(path_normal(path))
+        "isAbsolute" => .Bool(path.starts_with("/"))
+        "basename" => {
+            if args.len() > 1 && !(args[1] is .Undef) {
+                let suffix = path_str(args[1])?
+                if base.ends_with(suffix) { return .Str(base[..base.len()-suffix.len()].clone()) }
+            }
+            .Str(move base)
+        }
+        "dirname" => {
+            if dir.is_empty() { return .Str(".") }
+            if dir == "/" && path.starts_with("//") && !base.is_empty() { return .Str("//") }
+            .Str(move dir)
+        }
+        "extname" => .Str(move ext)
+        "parse" => {
+            let cell = Cell {}
+            cell.fields.insert("root", .Str(if path.starts_with("/") { "/" } else { "" }))
+            cell.fields.insert("dir", .Str(move dir))
+            cell.fields.insert("base", .Str(base.clone()))
+            cell.fields.insert("ext", .Str(ext.clone()))
+            cell.fields.insert("name", .Str(base[..base.len()-ext.len()].clone()))
+            vm.alloc(move cell)
+        }
+        _ => fail Fault { msg: "Unsupported path API '$op'" }
+    }
+}

@@ -1,0 +1,30 @@
+namespace pulse
+
+pub fn problem(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("pulse: $message")
+    2
+}
+
+pub fn print_line(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$message\n") catch {
+        std.sys.IoError { .. } => return 1
+    }
+    0
+}
+
+// Resolve resources from the executable itself, including when launched via symlink.
+pub fn bin_dir() -> str needs { std.sys.Process, std.sys.Fs } {
+    let exe = std.sys.Process.self_path() ?? "pulse"
+    let real = std.path.resolve(exe) ?? exe.clone()
+    let dir = std.path.parent(real) ?? "."
+    // blood run puts the temporary executable in .blood/store-main/run.
+    if dir.ends_with("/.blood/store-main/run") || dir.ends_with("/.blood/store/run") {
+        return std.path.normalize("$dir/../../../bin")
+    }
+    dir
+}
+
+pub fn append_args(mut dest: Vec<str>, values: Vec<str>, start: u64) {
+    for i in start..values.len() { dest.push(values[i].clone()) }
+}
+

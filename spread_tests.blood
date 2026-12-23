@@ -1,0 +1,98 @@
+namespace pulse
+
+priv fn spread_eval(source: str) -> Val
+    needs { std.sys.Stdio, std.sys.Env, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let vm = Machine {}
+    vm.initialize("spread.tsx",[])
+    let tree = match parse_js(source) {
+        .Ok(js) => js
+        .Err(msg) => fail Fault { msg }
+    }
+    vm.eval(0,tree)?
+}
+
+test "spread copies object properties in expression order" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let result = spread_eval(r#"
+          const state = {x: 4, nested: {a: 'ok'}}
+          let n = 0
+          function read() { n += 1; return state }
+          const updated = {...read(), x: 7, ...null, ...undefined, ...false}
+          assert.equal(n, 1)
+          assert.equal(updated.nested, state.nested)
+          assert.equal(state.x, 4)
+          assert.equal(updated.x, 7)
+          const indexed = {...[1,2,3], ...'AB'}
+          indexed[0] + indexed[1] + indexed[2]
+        "#)?
+        assert result == .Str("AB3")
+    }
+}
+
+test "spread expands multiple iterables and typed rest arguments" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let result = spread_eval(r#"
+          const join = (separator: string, ...xs: string[]) => xs.join(separator)
+          const names = ['Ada','Ken']
+          const copy = [...names, ...'音楽', 'Tom']
+          assert.equal(join('-'), '')
+          assert.equal(Math.max(1, ...[2,8], 5), 8)
+          assert.equal([...Buffer.from('ab')].join(','), '97,98')
+          join('-', ...copy, ...['Yui'])
+        "#)?
+        assert result == .Str("Ada-Ken-音-楽-Tom-Yui")
+        assert (try spread_eval("[...{x:1}]")).is_err()
+        assert parse_js("function bad(...args, y) {}").is_err()
+    }
+}
+
+test "spread JSX props preserve ordering, children and escapes" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let result = spread_eval(r#"
+          const view = {className:'old', children:'ignored'}
+          function Button(props) { return <button {...props}/> }
+          const label = 'A & B'
+          Pulse.render(<Button {...view} className="new" {...{title:label}}>Go</Button>)
+        "#)?
+        assert result == .Str(r#"<button class="new" title="A &amp; B">Go</button>"#)
+        assert parse_js("<div {props} />").is_err()
+    }
+}
+
+test "spread survives JSX bundling and minification" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let code = r#"
+          const props = {className: "base"}
+          const get = (...xs) => xs.join("")
+          const label = get(...["ab"], ...["cd"])
+          const view = <p {...props}>{label}</p>
+          assert.equal(Pulse.render(view), '<p class="base">abcd</p>')
+        "#
+        for compact in [false,true] {
+            let .Ok(program) = load_program("main.tsx",code,compact) else { assert false; return }
+            assert program.code.contains("...")
+            let _ = spread_eval(program.code)?
+        }
+    }
+}
+
+test "spread forwards object rest props and array rest in bundles" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let code = r#"
+          function Badge({title: label, ...rest}) {
+            return <span {...rest}>{label}</span>
+          }
+          const props = {title:'One', id:'pill'}
+          const {title, ...other} = props
+          const [first, ...tail] = [1,2,3]
+          assert.equal(other.id, 'pill')
+          assert.equal(Object.keys(other).length, 1)
+          assert.equal(tail.join(','), '2,3')
+          assert.equal(Pulse.render(<Badge {...props}/>), '<span id="pill">One</span>')
+        "#
+        let _ = spread_eval(code)?
+        let .Ok(program) = load_program("badge.tsx",code,true) else { assert false; return }
+        let _ = spread_eval(program.code)?
+        assert parse_js("const {...rest, later} = thing").is_err()
+    }
+}

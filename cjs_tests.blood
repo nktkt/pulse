@@ -1,0 +1,51 @@
+namespace pulse
+
+test "CommonJS links nested dependencies and preserves shared exports" {
+    provide { Fixture } {
+        std.sys.Fs.make_dir_all("node_modules/a/node_modules/b")?
+        std.sys.write_text("node_modules/a/package.json", r#"{"main":"lib.cjs"}"#)?
+        std.sys.write_text("node_modules/a/lib.cjs", """
+            const helper = require('b')
+            const offset = require('./value.json').n
+            module.exports = function double(n) { return helper.calc(n) + offset }
+            """)?
+        std.sys.write_text("node_modules/a/value.json", r#"{"n":2}"#)?
+        std.sys.write_text("node_modules/a/node_modules/b/index.js", "exports.calc = n => n * 2;")?
+        let raw = "import f from 'a'; const same = require('a'); console.log(f(20), same === f)"
+        assert dispatch(["-e", raw.clone()], 0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "42 true\n"
+        std.sys.write_text("app.js", raw)?
+        assert dispatch(["build", "app.js", "--minify"], 0) == 0
+        std.sys.Fs.remove_tree("node_modules")?
+        assert dispatch(["dist/app.js"], 0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.ends_with("42 true\n")
+    }
+}
+
+test "CommonJS executes once at first use and exposes named properties" {
+    provide { Fixture } {
+        std.sys.write_text("lib.cjs", "console.log('loaded'); module.exports.twice = x => x * 2")?
+        let code = """
+            function get() { return require("./lib.cjs"); }
+            console.log("start")
+            console.log(get().twice(11), get() === get())
+            """
+        assert dispatch(["-e", code], 0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "start\nloaded\n22 true\n"
+        assert dispatch(["-e", "import {twice} from './lib.cjs'; console.log(twice(2));"], 0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.ends_with("loaded\n4\n")
+    }
+}
+
+test "CommonJS resolves require conditions and fails on nonliteral paths" {
+    provide { Fixture } {
+        std.sys.Fs.make_dir_all("node_modules/dual")?
+        std.sys.write_text("node_modules/dual/package.json", r#"{"exports":{".":{"require":"./c.cjs","import":"./e.mjs"}}}"#)?
+        std.sys.write_text("node_modules/dual/c.cjs", "module.exports = 4")?
+        std.sys.write_text("node_modules/dual/e.mjs", "export default 6")?
+        assert dispatch(["-e","import n from 'dual'; console.log(n + require('dual'))"],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "10\n"
+        assert dispatch(["-e","let id = 'dual'; require(id)"],0) != 0
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("single string literal")
+    }
+}

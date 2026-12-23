@@ -1,0 +1,239 @@
+namespace pulse
+
+pub const VERSION: str = "0.5.0"
+
+priv fn environment() -> Cell needs { std.sys.Env, std.sys.Fs } {
+    let env = Cell {}
+    let dotenv = std.sys.Fs.read_text(".env") ?? ""
+    for row in dotenv.lines() {
+        let line = row.trim()
+        if line.starts_with("#") { continue }
+        if (try line.split_once("=")) is .Ok(parts) {
+            let name = parts.before.trim()
+            let value = parts.after.trim()
+            if value.len() >= 2 && (value.starts_with("\"") || value.starts_with("'")) && value.byte(0) == value.byte(value.len()-1) {
+                value = value[1..value.len()-1].clone()
+            }
+            env.fields.insert(move name, .Str(move value))
+        }
+    }
+    for pair in std.sys.Env.vars() { env.fields.insert(pair.0.clone(), .Str(pair.1.clone())) }
+    env
+}
+
+pub fn Machine.initialize(mut vm: Machine, file: str, args: Vec<str>) needs { std.sys.Env, std.sys.Fs } {
+    vm.threads.arch = if std.os.host_arch() is .Some(.Aarch64) { "arm64" } else { "x64" }
+    vm.threads.home = std.sys.Env.var("HOME") ?? ""
+    vm.threads.hostname = std.sys.Env.hostname() ?? ""
+    vm.threads.tmpdir = std.sys.Env.var("TMPDIR") ?? std.sys.Env.var("TMP") ?? std.sys.Env.var("TEMP") ?? "/tmp"
+    vm.init_globals(file,args,environment())
+}
+
+pub fn Machine.init_globals(mut vm: Machine, file: str, args: Vec<str>, move vars: Cell) needs { std.sys.Fs } {
+    let values: Vec<Val> = [.Str("pulse"), .Str(file.clone())]
+    for arg in args { values.push(.Str(arg.clone())) }
+    let argv = vm.array(move values)
+    let env = vm.alloc(move vars)
+    let proc = Cell {tag:"emitter"}
+    proc.fields.insert("argv",argv.clone())
+    proc.fields.insert("env",env.clone())
+    proc.fields.insert("exitCode",.Num(0.0))
+    proc.fields.insert("exit",.Native("process.exit"))
+    proc.fields.insert("cwd",.Native("process.cwd"))
+    proc.fields.insert("hrtime",.Native("process.hrtime"))
+    proc.fields.insert("uptime",.Native("process.uptime"))
+    proc.fields.insert("nextTick",.Native("process.nextTick"))
+    proc.fields.insert("arch",.Str(vm.threads.arch.clone()))
+    proc.fields.insert("platform",.Str(if std.os.macos() { "darwin" } else if std.os.linux() { "linux" } else { "win32" }))
+    proc.fields.insert("stdout",.Native("process.stdout"))
+    proc.fields.insert("stderr",.Native("process.stderr"))
+    let versions = Cell {}
+    versions.fields.insert("pulse",.Str(VERSION))
+    proc.fields.insert("versions",vm.alloc(move versions))
+    let pv = vm.alloc(move proc)
+    vm.bind(0,"process",move pv)
+    let api = Cell {}
+    api.fields.insert("argv",move argv)
+    api.fields.insert("env",move env)
+    api.fields.insert("version",.Str(VERSION))
+    for op in ["serve","file","write","sleep","iterate","jsx","render","require"] { api.fields.insert(op.clone(), .Native("Pulse.$op")) }
+    let pulse = vm.alloc(move api)
+    vm.bind(0,"Pulse",pulse.clone())
+    vm.bind(0,"Bun",move pulse)
+    vm.bind(0,"Math",.Native("Math"))
+    vm.init_dom()
+    vm.init_compat(file)
+}
+
+priv fn parse_data(mut vm: Machine, s: str) -> Val fails { Fault } {
+    let json = std.json.Value.parse(s) ?? fail Fault { msg: "Invalid JSON" }
+    vm.from_json(json)
+}
+
+priv fn math_op(name: str, args: Vec<Val>) -> Val fails { Fault } {
+    let x = argument(args,0).number()
+    let y = argument(args,1).number()
+    match name {
+        "Math.sqrt" => .Num(x.sqrt())
+        "Math.pow" => .Num(x.pow(y))
+        "Math.abs" => .Num(x.abs())
+        "Math.floor" => .Num(x.floor())
+        "Math.ceil" => .Num(x.ceil())
+        "Math.round" => .Num((x + 0.5).floor())
+        "Math.trunc" => .Num(x.trunc())
+        "Math.max" | "Math.min" => {
+            let is_max = name == "Math.max"
+            let value = if is_max { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+            for arg in args {
+                let n = arg.number()
+                if n.is_nan() { return .Num(n) }
+                if (is_max && n > value) || (!is_max && n < value) { value = n }
+            }
+            .Num(value)
+        }
+        _ => fail Fault { msg: "Unknown method $name" }
+    }
+}
+
+pub fn Machine.builtin(mut vm: Machine, name: str, receiver: Val, args: Vec<Val>) -> Val needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let a = argument(args,0)
+    let b = argument(args,1)
+    match name {
+        "console.log" | "console.info" | "console.debug" | "console.error" | "console.warn" => {
+            let lines: Vec<str> = []
+            for v in args { lines.push(vm.printable(v)?) }
+            let line = std.text.join(lines," ")
+            if name == "console.error" || name == "console.warn" { std.sys.Stdio.eprintln(line) }
+            else {
+                std.sys.Stdio.write_out("$line\n") catch {
+                    e => fail Fault { msg: "stdout: ${e.kind.message()}" }
+                }
+            }
+            .Undef
+        }
+        "process.exit" => fail Fault { kind:"exit", value: if args.is_empty() { .Num(0.0) } else { a } }
+        "process.cwd" => .Str(std.sys.Fs.resolve(".") ?? ".")
+        "process.stdout.write" | "process.stderr.write" => {
+            let data = vm.buffer_bytes(a) ?? std.bytes.of_str(vm.display(a))
+            if name == "process.stdout.write" { std.sys.Stdio.write_out(data) ?? fail Fault {msg:"Cannot write stdout"} }
+            else { std.sys.Stdio.write_err_bytes(data) ?? fail Fault {msg:"Cannot write stderr"} }
+            .Bool(true)
+        }
+        "performance.now" | "process.uptime" => {
+            let elapsed = std.sys.Clock.now()-vm.started
+            .Num(elapsed.to_f64() / (if name == "performance.now" { 1000000.0 } else { 1000000000.0 }))
+        }
+        "process.hrtime" => {
+            let t = std.sys.Clock.now()
+            let sec = (t/1000000000).to_f64()
+            let ns = (t%1000000000).to_f64()
+            if !(a is .Undef) {
+                sec -= vm.get_prop(a,"0").number()
+                ns -= vm.get_prop(a,"1").number()
+                if ns < 0.0 { sec -= 1.0; ns += 1000000000.0 }
+            }
+            vm.array([.Num(sec),.Num(ns)])
+        }
+        "module.isBuiltin" => {
+            let spec = vm.display(a)
+            .Bool(spec == "node:test" || (!compat_name(spec).is_empty() && !spec.starts_with("react")))
+        }
+        "requestAnimationFrame" | "process.nextTick" | "setInterval" | "clearInterval" | "setImmediate" | "clearImmediate" |
+        "timers.promises.setTimeout" | "timers.promises.setImmediate" |
+        "Pulse.sleep" | "setTimeout" | "clearTimeout" | "queueMicrotask" | "Promise" => vm.promise_api(name,receiver,args)?
+        _ if name.starts_with("Promise.") || name.starts_with("promise.") => vm.promise_api(name,receiver,args)?
+        "Date.now" => .Num((std.sys.Clock.wall().ns / 1000000).to_f64())
+        _ if name.starts_with("querystring.") || name.starts_with("string_decoder.") => vm.query_api(name,receiver,args)?
+        _ if name.starts_with("http.") => vm.http_api(name,receiver,args)?
+        _ if stream_api_name(name) => vm.stream_api(name,receiver,args)?
+        _ if name.starts_with("fs.") || name.starts_with("path.") => vm.fs_api(name,receiver,args)?
+        _ if node_core_name(name) => vm.node_core(name,receiver,args)?
+        _ if name.starts_with("worker_threads.") => vm.worker_api(name,receiver,args)?
+        "Pulse.require" => vm.compat_import(a)?
+        _ if name.starts_with("DOM.") => vm.dom_api(name,receiver,args)?
+        _ if name.starts_with("React") || name.starts_with("JSXRuntime.") => vm.react_api(name,receiver,args)?
+        "Pulse.jsx" => vm.jsx(args)?
+        "Pulse.render" => .Str(vm.render_html(a)?)
+        "Pulse.file" => {
+            let file = Cell { tag: "file" }
+            file.fields.insert("name",move a)
+            for op in ["text","json","exists"] { file.fields.insert(op.clone(),.Native("file.$op")) }
+            vm.alloc(move file)
+        }
+        "file.text" | "file.exists" | "file.json" => {
+            let path = vm.display(vm.get_prop(receiver,"name"))
+            if name == "file.exists" { return .Bool(std.sys.Fs.exists(path) ?? false) }
+            let content = std.sys.Fs.read_text(path) ?? fail Fault { msg: "Cannot read $path as UTF-8" }
+            if name == "file.json" { parse_data(mut vm,content)? } else { .Str(move content) }
+        }
+        "Pulse.write" => {
+            let path = if a is .Obj(_) { vm.display(vm.get_prop(a,"name")) } else { vm.display(a) }
+            let data = vm.printable(b)?
+            std.sys.Fs.write_atomic(path,data) catch {
+                e => fail Fault { msg: "Cannot write $path: ${e.kind.message()}" }
+            }
+            .Num(data.len().to_f64())
+        }
+        "Error" | "TypeError" | "RangeError" => vm.error_value(name, if a is .Undef { "" } else { vm.display(a) })
+        "Number" | "parseFloat" => .Num(if args.is_empty() { 0.0 } else { a.number() })
+        "Number.isNaN" => .Bool(a is .Num(_) && a.number().is_nan())
+        "Number.isFinite" => .Bool(a is .Num(_) && a.number().is_finite())
+        "Number.isInteger" | "Number.isSafeInteger" => .Bool(a is .Num(_) && a.number().is_finite() &&
+            a.number().trunc() == a.number() && (name == "Number.isInteger" || a.number().abs() <= 9007199254740991.0))
+        "parseInt" => .Num(a.number().trunc())
+        "Boolean" => .Bool(a.truth())
+        "String" => .Str(if args.is_empty() { "" } else { vm.printable(a)? })
+        "Object.keys" | "Object.values" => {
+            let .Obj(i) = a else { fail Fault { msg: "Expected object" } }
+            let vals: Vec<Val> = []
+            let keys = name == "Object.keys"
+            for j in 0..vm.heap[i].items.len() {
+                vals.push(if keys { .Str("$j") } else { vm.heap[i].items[j].clone() })
+            }
+            for key in vm.heap[i].fields.keys_view() {
+                vals.push(if keys { .Str(key.clone()) } else { vm.get_prop(a,key) })
+            }
+            vm.array(move vals)
+        }
+        "JSON.parse" => {
+            let data = vm.display(a)
+            parse_data(mut vm, data)?
+        }
+        "JSON.stringify" => if a is .Undef { .Undef } else { .Str(vm.json(a)) }
+        "test" | "it" | "describe" => vm.suite(name,args)?
+        "expect" => {
+            let positive = Cell { tag: "expect" }
+            positive.fields.insert("actual",move a)
+            positive.fields.insert("negative",.Bool(false))
+            let negative = positive.clone()
+            negative.fields.insert("negative",.Bool(true))
+            vm.add_async_matchers(mut positive, mut negative)
+            positive.fields.insert("not",vm.alloc(move negative))
+            vm.alloc(move positive)
+        }
+        "Pulse.serve" | "Response" | "Response.json" | "URL" | "query.get" | "request.text" | "request.json" | "server.stop" => vm.web_api(name,receiver,args)?
+        _ if name.starts_with("Math.") => math_op(name,args)?
+        _ if name.starts_with("String.") => vm.string_op(name,receiver,args)?
+        _ if name.starts_with("Array.") => vm.array_op(name,receiver,args)?
+        _ if name.starts_with("expect.") || name.starts_with("assert") => vm.check_match(name,receiver,args)?
+        _ => fail Fault { msg: "Unsupported API '$name'" }
+    }
+}
+
+test "typed functions, expressions, loops and arrays execute in Blood" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let vm = Machine {}
+        vm.initialize("calc.ts",[])
+        let .Ok(tree) = parse_js("""
+            function sum(n: number): number {
+              let acc = 0;
+              for (let i = 0; i < n; i++) acc += i;
+              return acc;
+            }
+            const arr = [1,2,3].map(n => n * n);
+            arr.reduce((a,b) => a + b, sum(5));
+            """) else { assert false; return }
+        let result = vm.eval(0,tree)?
+        assert result == .Num(24.0)
+    }
+}

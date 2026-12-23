@@ -1,0 +1,371 @@
+namespace pulse
+
+// Link local packages and verified npm graphs. No lifecycle hooks are run.
+pub struct PackageError { reason: str }
+
+@derive(std.Json, std.Eq)
+priv struct LocalPackage {
+    source: str
+    version: str
+    dev: bool
+    store: str = ""
+}
+
+@derive(std.Json)
+priv struct LocalLock {
+    pulse: u64
+    packages: Map<str, LocalPackage>
+    registry: Map<str,NpmPackage> = Map.new()
+}
+
+pub fn pkg_error(reason: str) -> PackageError {
+    PackageError { reason: reason.clone() }
+}
+
+priv fn pkg_segment(part: str) -> bool {
+    if part.is_empty() || part.starts_with(".") || part == "node_modules" { return false }
+    for i in 0..part.len() {
+        let ch = part.byte(i)
+        if !std.text.is_ascii_alnum(ch) && ch != '-' && ch != '_' && ch != '.' { return false }
+    }
+    true
+}
+
+pub fn pkg_name(name: str) -> bool {
+    if name.len() > 214 { return false }
+    if !name.starts_with("@") { return pkg_segment(name) }
+    let parts = name[1..].clone().split("/")
+    parts.len() == 2 && pkg_segment(parts[0]) && pkg_segment(parts[1])
+}
+
+pub fn pkg_read(path: str) -> Map<str, std.json.Value>
+    needs { std.sys.Fs } fails { PackageError, std.sys.IoError } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, std.u64.MAX)?
+    match (try std.json.decode_bytes<Map<str, std.json.Value>>(data)) {
+        .Ok(obj) => obj
+        .Err(e) => fail pkg_error("Invalid $path at byte ${e.at} (expected ${e.expected})")
+    }
+}
+
+priv fn pkg_table(obj: Map<str, std.json.Value>, key: str)
+    -> Map<str, str> fails { PackageError } {
+    let .Some(value) = obj.get_view(key) else { return Map.new() }
+    match (try std.json.decode<Map<str, str>>(value.encode())) {
+        .Ok(data) => data
+        .Err(_) => fail pkg_error("Expected a string map in package.json '$key'")
+    }
+}
+
+pub fn pkg_string(obj: Map<str, std.json.Value>, key: str) -> str {
+    let .Some(v) = obj.get_view(key) else { return "" }
+    v.as_str() ?? ""
+}
+
+priv fn pkg_lock() -> LocalLock needs { std.sys.Fs } fails { PackageError, std.sys.IoError } {
+    if !std.sys.Fs.exists("pulse.lock")? { return LocalLock { pulse: 1, packages: Map.new() } }
+    let data = std.sys.Fs.read_regular_bounded_nofollow("pulse.lock", std.u64.MAX)?
+    let .Ok(lock) = try std.json.decode_bytes<LocalLock>(data) else {
+        fail pkg_error("Invalid pulse.lock. Refusing to overwrite it.")
+    }
+    if lock.pulse != 1 { fail pkg_error("Unsupported pulse.lock version") }
+    if lock.registry.len() > REGISTRY_LIMIT { fail pkg_error("Invalid registry lock size") }
+    for (id,pkg) in lock.registry.entries() { validate_artifact(id,pkg)? }
+    let key = graph_key(lock.registry)
+    for (name, pkg) in lock.packages.entries() {
+        if pkg.source.starts_with("npm:") && pkg_name(name) && pkg.store == key && lock.registry.contains(registry_id(name,pkg.version)) { continue }
+        if !pkg_name(name) || !pkg.source.starts_with("file:") || pkg.source.len() <= 5 {
+            fail pkg_error("Invalid package in pulse.lock: $name")
+        }
+    }
+    lock
+}
+
+priv fn pkg_source(spec: str) -> str fails { PackageError } {
+    if spec.starts_with("file:") && spec.len() > 5 { return spec[5..].clone() }
+    if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with("/") { return spec.clone() }
+    fail pkg_error("Invalid local package directory: $spec")
+}
+
+priv fn pkg_local(dir: str, dev: bool) -> (str, LocalPackage)
+    needs { std.sys.Fs } fails { PackageError, std.sys.IoError } {
+    let cwd = std.sys.Fs.resolve(".")?
+    let root = std.sys.Fs.resolve(dir)?
+    let rel = std.path.relative(cwd, root)
+    if rel == "." || rel == "node_modules" || rel.starts_with("node_modules/") {
+        fail pkg_error("Expected a separate package directory: $dir")
+    }
+    let obj = pkg_read(std.path.join(root, "package.json"))?
+    let name = pkg_string(obj, "name")
+    if !pkg_name(name) { fail pkg_error("Missing or invalid name in $dir/package.json") }
+    let version = pkg_string(obj, "version")
+    let source = "file:$rel"
+    (move name, LocalPackage { source, version, dev })
+}
+
+priv fn pkg_target(name: str, pkg: LocalPackage) -> str {
+    let parent = if name.starts_with("@") { "../.." } else { ".." }
+    if pkg.source.starts_with("npm:") {
+        let start = if name.starts_with("@") { ".." } else { "." }
+        return "$start/.pulse/${pkg.store}/${package_hash(registry_id(name,pkg.version))}/package"
+    }
+    "$parent/${pkg.source[5..]}"
+}
+
+priv fn is_local(item: str) -> bool {
+    item.starts_with("file:") || item.starts_with("./") || item.starts_with("../") || item.starts_with("/")
+}
+
+priv fn pkg_collect(deps: Map<str,str>, dev: bool, old: LocalLock, mut next: LocalLock, mut resolver: Resolver)
+    needs { std.sys.Fs, Registry } fails { PackageError, std.sys.IoError } {
+    let names = deps.keys()
+    names.sort()
+    for key in names {
+        if !pkg_name(key) { fail pkg_error("Invalid dependency name: $key") }
+        if next.packages.contains(key) { fail pkg_error("Duplicate dependency: $key") }
+        let spec = deps.lookup(key) ?? ""
+        if is_local(spec) {
+            let dir = pkg_source(spec)?
+            let (name, pkg) = pkg_local(dir,dev)?
+            if name != key { fail pkg_error("$dir/package.json declares '$name', expected '$key'") }
+            next.packages.insert(move name,move pkg)
+            continue
+        }
+        let source = "npm:$spec"
+        if old.packages.lookup(key) is .Some(prior) {
+            if prior.source == source {
+                resolver.restore(registry_id(key,prior.version),old.registry)?
+                next.packages.insert(key.clone(), LocalPackage { source, version: prior.version, dev })
+                continue
+            }
+        }
+        let version = resolver.resolve(key,spec)?
+        next.packages.insert(key.clone(),LocalPackage { source, version, dev })
+    }
+}
+
+priv struct PackageLink {
+    path: str
+    before: str
+    after: str
+}
+
+pub fn pkg_directory(path: str) needs { std.sys.Fs } fails { PackageError, std.sys.IoError } {
+    if std.sys.Fs.exists(path)? && !(std.sys.Fs.stat(path)?.kind is .Dir) {
+        fail pkg_error("Expected a directory, refusing to write through $path")
+    }
+}
+
+// Validate the full plan before touching node_modules. Only exact links recorded
+// in our previous lock may be changed. In particular, never delete a directory.
+priv fn pkg_plan(old: LocalLock, next: LocalLock) -> Vec<PackageLink>
+    needs { std.sys.Fs } fails { PackageError, std.sys.IoError } {
+    pkg_directory("node_modules")?
+    let names = old.packages.keys()
+    for name in next.packages.keys_view() {
+        if !old.packages.contains(name) { names.push(name.clone()) }
+    }
+    let changes: Vec<PackageLink> = []
+    for name in names {
+        let path = "node_modules/$name"
+        if name.starts_with("@") { pkg_directory(std.path.parent(path) ?? "node_modules")? }
+        let before = ""
+        let after = ""
+        if next.packages.lookup(name) is .Some(pkg) { after = pkg_target(name, pkg) }
+        if std.sys.Fs.exists(path)? {
+            let .Some(pkg) = old.packages.lookup(name) else { fail pkg_error("Refusing to overwrite $path") }
+            before = pkg_target(name, pkg)
+            if !(std.sys.Fs.stat(path)?.kind is .Symlink) || std.sys.Fs.read_link(path)? != before {
+                fail pkg_error("$path has changed. Refusing to replace it.")
+            }
+        }
+        if before != after { changes.push(PackageLink { path, before, after }) }
+    }
+    changes
+}
+
+priv fn pkg_restore(changes: Vec<PackageLink>, count: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    let i = count
+    while i > 0 {
+        i -= 1
+        let change = changes[i]
+        if !change.after.is_empty() && (std.sys.Fs.read_link(change.path) ?? "") == change.after {
+            if (try std.sys.Fs.remove(change.path)) is .Err(e) {
+                std.sys.Stdio.eprintln("pulse: cannot undo link ${change.path}: ${e.kind.message()}")
+            }
+        }
+        if !change.before.is_empty() {
+            if (try std.sys.Fs.symlink(change.before, change.path)) is .Err(e) {
+                std.sys.Stdio.eprintln("pulse: cannot restore ${change.path}: ${e.kind.message()}")
+            }
+        }
+    }
+}
+
+priv fn pkg_save(path: str, json: str) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let text = std.json.format_pretty(json)?
+    std.sys.Fs.write_atomic(path, "$text\n")?
+}
+
+priv fn pkg_apply(old: LocalLock, next: LocalLock, manifest: str, frozen: bool, offline: bool)
+    needs { std.sys.Fs, std.sys.Stdio, Registry } fails { PackageError, std.sys.IoError, std.json.Bad } {
+    let current = std.json.encode(old)
+    let updated = std.json.encode(next)
+    let locked = std.sys.Fs.exists("pulse.lock")?
+    if frozen && (!locked || current != updated) {
+        fail pkg_error("Missing or stale pulse.lock. Run pulse install first.")
+    }
+    let changes = pkg_plan(old, next)?
+    install_registry(next.registry,InstallOptions { offline, frozen })?
+    let count: u64 = 0
+    errdefer pkg_restore(changes, count)
+    for change in changes {
+        if !change.after.is_empty() {
+            std.sys.Fs.make_dir_all(std.path.parent(change.path) ?? "node_modules")?
+        }
+        if !change.before.is_empty() { std.sys.Fs.remove(change.path)? }
+        count += 1
+        if !change.after.is_empty() { std.sys.Fs.symlink(change.after, change.path)? }
+    }
+    let changed = !locked || current != updated
+    if changed { pkg_save("pulse.lock", updated)? }
+    errdefer {
+        if changed {
+            let undo = if locked { try std.sys.Fs.write_atomic("pulse.lock", current) }
+                else { try std.sys.Fs.remove("pulse.lock") }
+            if undo is .Err(e) {
+                std.sys.Stdio.eprintln("pulse: cannot restore pulse.lock: ${e.kind.message()}")
+            }
+        }
+    }
+    if !manifest.is_empty() { pkg_save("package.json", manifest)? }
+}
+
+priv fn pkg_set(mut obj: Map<str, std.json.Value>, key: str, data: Map<str, str>)
+    fails { std.json.Bad } {
+    if data.is_empty() && !obj.contains(key) { return }
+    obj.insert(key.clone(), std.json.Value.parse(std.json.encode(data))?)
+}
+
+priv fn pkg_manage(command: str, args: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Stdio, Registry } fails { PackageError, std.sys.IoError, std.json.Bad } {
+    let adding_spec = for arg in args { if !arg.starts_with("-") { break true } } else { false }
+    let add = command == "add" || ((command == "install" || command == "i") && adding_spec)
+    let remove = command == "remove"
+    let frozen = command == "ci"
+    let dev = false
+    let offline = false
+    let items: Vec<str> = []
+    for arg in args {
+        if add && (arg == "-D" || arg == "--dev" || arg == "--save-dev") { dev = true }
+        else if !add && !remove && arg == "--frozen-lockfile" { frozen = true }
+        else if arg == "--offline" { offline = true }
+        else if arg.starts_with("-") { fail pkg_error("Unknown option: $arg") }
+        else { items.push(arg.clone()) }
+    }
+    if (add || remove) && items.is_empty() { fail pkg_error("Expected a package for pulse $command") }
+    if !add && !remove && !items.is_empty() { fail pkg_error("Use pulse add <package> or pulse add ./path.") }
+    let obj = if add && !std.sys.Fs.exists("package.json")? {
+        std.json.decode<Map<str, std.json.Value>>(r#"{"private":true}"#)?
+    } else { pkg_read("package.json")? }
+    let deps = pkg_table(obj, "dependencies")?
+    let tools = pkg_table(obj, "devDependencies")?
+    let old = pkg_lock()?
+    for item in items {
+        if remove {
+            if !pkg_name(item) || (!deps.contains(item) && !tools.contains(item)) {
+                fail pkg_error("Unknown package: $item")
+            }
+            let _ = deps.shift_remove(item)
+            let _ = tools.shift_remove(item)
+        } else {
+            let (name, spec) = if is_local(item) {
+                let (local, pkg) = pkg_local(pkg_source(item)?, dev)?
+                (local, pkg.source)
+            } else { registry_spec(item)? }
+            if dev {
+                let _ = deps.shift_remove(name)
+                tools.insert(move name, move spec)
+            } else {
+                let _ = tools.shift_remove(name)
+                deps.insert(move name, move spec)
+            }
+        }
+    }
+    let next = LocalLock { pulse: 1, packages: Map.new() }
+    let resolver = Resolver { offline, frozen }
+    pkg_collect(deps, false, old, mut next, mut resolver)?
+    pkg_collect(tools, true, old, mut next, mut resolver)?
+    next.registry = resolver.artifacts
+    let key = graph_key(next.registry)
+    for name in next.packages.keys() {
+        let pkg = next.packages.get(name) ?? fail pkg_error("Missing $name")
+        if pkg.source.starts_with("npm:") {
+            pkg.store = key.clone()
+            next.packages.insert(name.clone(),move pkg)
+        }
+    }
+    let manifest = ""
+    if add || remove {
+        pkg_set(mut obj, "dependencies", deps)?
+        pkg_set(mut obj, "devDependencies", tools)?
+        manifest = std.json.encode(obj)
+    }
+    pkg_apply(old, next, manifest, frozen, offline)?
+    "${next.packages.len()} direct packages, ${next.registry.len()} npm releases"
+}
+
+pub fn package_command(command: str, args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, Registry } {
+    let result = try {
+        let msg = pkg_manage(command, args)?
+        std.sys.Stdio.write_out("$msg\n")?
+        ""
+    } catch {
+        PackageError { reason } => reason
+        std.sys.IoError { path, kind } => "$path: ${kind.message()}"
+        std.json.Bad { at, expected, .. } => "Invalid JSON at byte $at (expected $expected)"
+    }
+    if result.is_empty() { return 0 }
+    std.sys.Stdio.eprintln("pulse $command: $result")
+    1
+}
+
+// Resolve tools from installed manifests, not shell wrappers under .bin.
+priv fn pkg_bin(name: str) -> str needs { std.sys.Fs } fails { PackageError, std.sys.IoError } {
+    if !pkg_segment(name) { fail pkg_error("Expected a local tool name") }
+    let lock = pkg_lock()?
+    pkg_directory("node_modules")?
+    let found = ""
+    for (key, pkg) in lock.packages.entries() {
+        let link = "node_modules/$key"
+        if key.starts_with("@") { pkg_directory(std.path.parent(link) ?? "node_modules")? }
+        if !std.sys.Fs.exists(link)? { continue }
+        if (std.sys.Fs.read_link(link) ?? "") != pkg_target(key, pkg) {
+            fail pkg_error("Different package at $link. Check pulse.lock")
+        }
+        let root = std.sys.Fs.resolve(link)?
+        let obj = pkg_read(std.path.join(root, "package.json"))?
+        let .Some(bin) = obj.get_view("bin") else { continue }
+        let file = if bin.is_str() {
+            if name != (std.path.file_name(key) ?? "") { continue }
+            bin.as_str() ?? ""
+        } else { pkg_table(obj, "bin")?.lookup(name) ?? "" }
+        if file.is_empty() { continue }
+        if !found.is_empty() { fail pkg_error("Multiple packages provide '$name'") }
+        let path = std.sys.Fs.resolve(std.path.join(root, file))?
+        let rel = std.path.relative(root, path)
+        if file.starts_with("/") || rel == ".." || rel.starts_with("../") || !(std.sys.Fs.stat(path)?.kind is .File) {
+            fail pkg_error("Expected a tool file inside $key: $file")
+        }
+        found = move path
+    }
+    if found.is_empty() { fail pkg_error("Unknown local tool '$name'. Run pulse install first.") }
+    found
+}
+
+pub fn local_bin(name: str) -> Result<str, str> needs { std.sys.Fs } {
+    try { .Ok(pkg_bin(name)?) } catch {
+        PackageError { reason } => .Err(reason)
+        std.sys.IoError { path, kind } => .Err("$path: ${kind.message()}")
+    }
+}

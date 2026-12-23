@@ -1,0 +1,286 @@
+namespace pulse
+
+// Keep authored properties separate from the used geometry. Rules in source
+// order with equal specificity override one another. Inline declarations are
+// applied last, except when the stylesheet used !important.
+pub struct Css {
+    props:Map<str,str> = Map.new()
+    font:f64 = 16.0
+    line:f64 = 20.0
+    bold:bool = false
+    color:u32 = 0x000000ff
+    display:str = "block"
+    vw:f64 = 1024.0
+    vh:f64 = 768.0
+}
+
+pub struct Rule {
+    selector:Vec<str>
+    weight:u64
+    text:str
+}
+
+pub fn Css.val(s:Css,key:str,otherwise:str = "") -> str {
+    let result = s.props.lookup(key) ?? otherwise.clone()
+    for _ in 0..6 {
+        if !result.starts_with("var(") || !result.ends_with(")") { break }
+        let parts = result[4..result.len()-1].clone().split(",")
+        result = s.props.lookup(parts[0].trim()) ?? (parts.get_cloned(1) ?? return otherwise.clone()).trim()
+    }
+    result
+}
+
+pub fn css_number(text:str,fallback:f64) -> f64 {
+    let x = std.num.parse_f64(text.trim()) ?? return fallback
+    if !x.is_finite() { return fallback }
+    std.num.clamp(x,-100000.0,100000.0)
+}
+
+pub fn Css.unit(s:Css,text:str,base:f64,fallback:f64 = 0.0) -> f64 {
+    if text.is_empty() || text is "auto" | "none" | "normal" { return fallback }
+    for unit in ["px","%","rem","em","vw","vh","pt"] {
+        if text.ends_with(unit) {
+            let ratio = match unit {
+                "%" => base/100.0, "rem" => 16.0, "em" => s.font, "pt" => 4.0/3.0
+                "vw" => s.vw/100.0, "vh" => s.vh/100.0, _ => 1.0
+            }
+            return std.num.clamp(css_number(text[..text.len()-unit.len()].clone(),0.0)*ratio,-100000.0,100000.0)
+        }
+    }
+    css_number(text,fallback)
+}
+
+pub fn Css.len_px(s:Css,key:str,base:f64,fallback:f64 = 0.0) -> f64 {
+    s.unit(s.val(key),base,fallback)
+}
+
+pub fn css_ink(raw:str,fallback:u32 = 0) -> u32 {
+    let text = std.text.ascii_lower_str(raw.trim())
+    match text {
+        "transparent" | "none" => return 0
+        "white" => return 0xffffffff, "black" => return 0x000000ff
+        "red" => return 0xff0000ff, "green" => return 0x008000ff, "blue" => return 0x0000ffff
+        "yellow" => return 0xffff00ff, "orange" => return 0xffa500ff, "purple" => return 0x800080ff
+        "navy" => return 0x000080ff, "gray" | "grey" => return 0x808080ff
+        "teal" => return 0x008080ff, "pink" => return 0xffc0cbff
+        "lime" => return 0x00ff00ff, "silver" => return 0xc0c0c0ff
+        _ => {}
+    }
+    let color:u32 = 0
+    if text.starts_with("#") && (text.len() is 4 | 5 | 7 | 9) {
+        for i in 1..text.len() {
+            let digit = std.num.digit_value(text.byte(i)).to_u32()
+            if digit >= 16 { return fallback }
+            color = (color << 4) | digit
+            if text.len() <= 5 { color = (color << 4) | digit }
+        }
+        if text.len() == 4 || text.len() == 7 { color = (color << 8) | 255 }
+        return color
+    }
+    if (text.starts_with("rgb(") || text.starts_with("rgba(")) && text.ends_with(")") {
+        let start:u64 = if text.starts_with("rgb(") { 4 } else { 5 }
+        let items = text[start..text.len()-1].clone().replace(","," ").replace("/"," ").split_whitespace()
+        if items.len() < 3 { return fallback }
+        for i in 0..4 {
+            let n = if i == 3 { css_number(items.get_cloned(3) ?? "1",1.0)*255.0 } else { css_number(items[i],0.0) }
+            color = (color << 8) | std.num.clamp(n,0.0,255.0).round().to_u32()
+        }
+        return color
+    }
+    fallback
+}
+
+priv fn css_put(mut css:Css,mut ranks:Map<str,u64>,key:str,value:str,priority:u64) {
+    if priority < (ranks.lookup(key) ?? 0) { return }
+    css.props.insert(key.clone(),value.clone())
+    ranks.insert(key.clone(),priority)
+}
+
+priv fn css_declarations(mut s:Css,mut ranks:Map<str,u64>,text:str,specificity:u64) {
+    for part in text.split(";") {
+        let .Ok(pair) = try part.split_once(":") else { continue }
+        let key = std.text.ascii_lower_str(pair.before.trim())
+        let raw = pair.after.trim()
+        let priority = specificity
+        if raw.ends_with("!important") { priority += 10000000; raw = raw[..raw.len()-10].trim() }
+        if raw.is_empty() { continue }
+        if key is "margin" | "padding" {
+            let words = raw.split_whitespace()
+            if words.len() == 0 || words.len()>4 { continue }
+            let index:u64 = 0
+            for side in ["top","right","bottom","left"] {
+                let n = if words.len() == 3 && index == 3 { 1 } else { index % words.len() }
+                css_put(mut s,mut ranks,"$key-$side",words[n],priority)
+                index += 1
+            }
+        } else if key == "border" {
+            let words = raw.split_whitespace()
+            if words.len() == 0 { continue }
+            css_put(mut s,mut ranks,"border-width",words[0],priority)
+            if words.len() >= 3 { css_put(mut s,mut ranks,"border-color",words[2],priority) }
+        } else {
+            let prop = if key == "background" { "background-color" } else { key.clone() }
+            css_put(mut s,mut ranks,prop,raw,priority)
+        }
+    }
+}
+
+priv fn media_applies(query:str,width:f64) -> bool {
+    for kind in ["max-width","min-width"] {
+        let .Ok(pair) = try query.split_once(kind) else { continue }
+        let value = pair.after.split(")")[0].replace(":","").replace("px","")
+        let limit = css_number(value,width)
+        if kind == "max-width" && width > limit { return false }
+        if kind == "min-width" && width < limit { return false }
+    }
+    true
+}
+
+priv fn css_parse(source:str,width:f64,mut rules:Vec<Rule>,depth:u64) {
+    if depth > 6 { return }
+    let pos:u64 = 0
+    while pos < source.len() && rules.len() < 4096 {
+        let start = source.find_from("{",pos) ?? break
+        let pre = source[pos..start].trim()
+        let end = start+1
+        let level:u64 = 1
+        while end < source.len() {
+            if source.byte(end) == '{' { level += 1 }
+            if source.byte(end) == '}' { level -= 1; if level == 0 { break } }
+            end += 1
+        }
+        if end >= source.len() { break }
+        pos = end+1
+        let text = source[start+1..end].clone()
+        if pre.starts_with("@media") {
+            if media_applies(pre,width) { css_parse(text,width,mut rules,depth+1) }
+            continue
+        }
+        if pre.starts_with("@") { continue }
+        for selector in pre.split(",") {
+            let parts = selector.trim().replace(">"," > ").split_whitespace()
+            if parts.is_empty() || parts.len() > 64 { continue }
+            let weight:u64 = 0
+            for item in parts {
+                if item == ">" { continue }
+                if name_start(item.byte(0)) { weight += 1 }
+                for i in 0..item.len() {
+                    if item.byte(i) == '#' { weight += 10000 }
+                    if item.byte(i) is '.' | '[' | ':' { weight += 100 }
+                }
+            }
+            rules.push(Rule {selector:move parts,weight,text:text.clone()})
+        }
+    }
+}
+
+pub fn browser_rules(source:str,width:f64) -> Vec<Rule> {
+    let css = ""
+    let cursor:u64 = 0
+    while cursor < source.len() {
+        let a = source.find_from("/*",cursor) ?? source.len()
+        css.push(source[cursor..a])
+        if a == source.len() { break }
+        let b = source.find_from("*/",a+2) ?? break
+        cursor = b+2
+    }
+    let rules:Vec<Rule> = []
+    css_parse(css,width,mut rules,0)
+    rules
+}
+
+priv fn simple_match(vm:Machine,id:u64,part:str) -> bool {
+    let node = vm.dom.nodes[id]
+    if node.tag.starts_with("#") { return false }
+    if part == ":root" { return node.tag == "html" }
+    let .Ok(pair) = try part.split_once(":") else { return dom_match(vm,id,part) }
+    if !pair.before.is_empty() && !dom_match(vm,id,pair.before) { return false }
+    let parent = node.parent ?? return false
+    let index:u64 = 0
+    let count:u64 = 0
+    for c in vm.dom.nodes[parent].children {
+        if vm.dom.nodes[c].tag.starts_with("#") { continue }
+        count += 1
+        if c == id { index = count }
+    }
+    let pseudo = pair.after
+    if pseudo == "first-child" { return index == 1 }
+    if pseudo == "last-child" { return index == count }
+    if pseudo.starts_with("nth-child(") && pseudo.ends_with(")") {
+        let n = pseudo[10..pseudo.len()-1].trim()
+        if n == "odd" { return index%2 == 1 }
+        if n == "even" { return index%2 == 0 }
+        return index == (std.num.parse_u64(n) ?? 0)
+    }
+    false
+}
+
+priv fn matches_rule(vm:Machine,id:u64,selector:Vec<str>) -> bool {
+    let pos = selector.len()
+    let here = id
+    let direct = true
+    while pos > 0 {
+        pos -= 1
+        let part = selector[pos]
+        if part == ">" { direct = true; continue }
+        loop {
+            if simple_match(vm,here,part) { break }
+            if direct { return false }
+            here = vm.dom.nodes[here].parent ?? return false
+        }
+        if pos == 0 { return true }
+        direct = false
+        here = vm.dom.nodes[here].parent ?? return false
+    }
+    false
+}
+
+pub fn browser_style(vm:Machine,id:u64,parent:Css,rules:Vec<Rule>) -> Css {
+    let node = vm.dom.nodes[id]
+    let tag = node.tag
+    let s = Css {vw:parent.vw,vh:parent.vh,font:parent.font,line:parent.line,color:parent.color,bold:parent.bold}
+    for (key,value) in parent.props.entries() {
+        if key.starts_with("--") || (key is "text-align" | "white-space" | "line-height" | "pointer-events" | "visibility") { s.props.insert(key.clone(),value.clone()) }
+    }
+    if tag == "#text" { s.display = "inline"; return s }
+    let defaults = match tag {
+        "body" => "margin:8px"
+        "head" | "meta" | "link" | "title" | "style" | "script" | "noscript" | "template" => "display:none"
+        "h1" => "font-size:2em;font-weight:bold;margin:0.67em 0"
+        "h2" => "font-size:1.5em;font-weight:bold;margin:0.83em 0"
+        "h3" => "font-size:1.17em;font-weight:bold;margin:1em 0"
+        "h4" | "h5" | "h6" => "font-weight:bold;margin:1em 0"
+        "p" | "ul" | "ol" | "pre" => "margin:1em 0"
+        "strong" | "b" => "display:inline;font-weight:bold"
+        "a" => "display:inline;color:#0000ee"
+        "small" => "display:inline;font-size:0.83em"
+        "span" | "label" | "i" | "em" | "code" | "time" | "br" | "u" => "display:inline"
+        "button" | "input" => "display:inline-block;background:#eee;border:1px solid #888;border-radius:3px;padding:4px 9px;text-align:center"
+        "hr" => "height:1px;background:#aaa;margin:0.5em 0"
+        "img" => "display:inline-block"
+        _ => ""
+    }
+    let ranks = Map.new<str,u64>()
+    css_declarations(mut s,mut ranks,defaults,0)
+    for rule in rules {
+        if matches_rule(vm,id,rule.selector) { css_declarations(mut s,mut ranks,rule.text,rule.weight+1) }
+    }
+    let inline = vm.get_prop(node.value,"style")
+    let raw = vm.display(node.attrs.lookup("style") ?? .Str(""))
+    css_declarations(mut s,mut ranks,raw,1000000)
+    if inline is .Obj(i) && !vm.heap[i].fields.is_empty() {
+        css_declarations(mut s,mut ranks,vm.css_text(inline),1000000)
+    }
+    s.font = std.num.clamp(s.len_px("font-size",parent.font,parent.font),1.0,500.0)
+    s.bold = match s.val("font-weight") {
+        "bold" | "bolder" | "600" | "700" | "800" | "900" => true
+        "normal" | "400" | "500" | "300" | "200" | "100" => false
+        _ => parent.bold
+    }
+    let lh = s.val("line-height")
+    s.line = std.num.clamp(if (try std.num.parse_f64(lh)) is .Ok(mult) && mult.is_finite() { s.font*mult }
+        else { s.unit(lh,s.font,s.font*1.25) },1.0,10000.0)
+    s.color = css_ink(s.val("color"),parent.color)
+    s.display = s.val("display","block")
+    s
+}

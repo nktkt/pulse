@@ -1,0 +1,107 @@
+namespace pulse
+
+priv struct BuildOptions {
+    entries: Vec<str> = []
+    dir: str = ""
+    out: str = ""
+    compile: bool = false
+    minify: bool = false
+    watch: bool = false
+}
+
+priv fn options(args: Vec<str>) -> Result<BuildOptions,str> {
+    let opt = BuildOptions {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        match arg {
+            "--compile" => opt.compile = true
+            "--minify" => opt.minify = true
+            "--watch" => opt.watch = true
+            _ if !arg.starts_with("-") => opt.entries.push(arg.clone())
+            _ => {
+                let parts = arg.split_once("=") ?? std.text.Pair { before:arg.clone(), after:"" }
+                let flag = parts.before
+                if !(flag is "--outfile" | "-o" | "--outdir") { return .Err("Unknown build option '$arg'") }
+                let value = if arg.contains("=") { parts.after.clone() } else {
+                    if i >= args.len() || args[i].starts_with("-") { return .Err("Missing value for $flag") }
+                    i += 1
+                    args[i-1].clone()
+                }
+                if value.is_empty() { return .Err("Empty value for $flag") }
+                if flag == "--outdir" { opt.dir = move value } else { opt.out = move value }
+            }
+        }
+    }
+    if opt.entries.is_empty() { return .Err("Usage: pulse build <entry> [-o file]") }
+    if !opt.dir.is_empty() && !opt.out.is_empty() { return .Err("Choose --outdir or --outfile") }
+    if opt.entries.len() > 1 && (opt.compile || !opt.out.is_empty()) { return .Err("Expected one entry") }
+    if opt.watch && opt.compile { return .Err("Cannot watch --compile builds") }
+    if opt.dir.is_empty() { opt.dir = "dist" }
+    .Ok(move opt)
+}
+
+priv fn save_bundle(path: str, code: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+    std.sys.Fs.write_atomic(path,code)?
+}
+
+pub fn run_build(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let opt = match options(args) {
+        .Err(msg) => return problem(msg)
+        .Ok(o) => o
+    }
+    let prior = opt.entries.clone()
+    loop {
+        let files: Vec<str> = []
+        let code = build_once(opt,mut files)
+        if !opt.watch { return code }
+        if code == 0 { prior = move files }
+        std.sys.Stdio.eprintln("Watching build inputs. Press Ctrl+C to stop.")
+        wait_for_edit(prior)
+    }
+}
+
+priv fn build_once(opt: BuildOptions, mut files: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let seen = Set.new<str>()
+    let bundles: Vec<Program> = []
+    let outputs: Vec<str> = []
+    for entry in opt.entries {
+        let src = match input_text(entry) {
+            .Ok(s) => s
+            .Err(msg) => return problem(msg)
+        }
+        let program = match load_program(entry,src,opt.minify) {
+            .Ok(p) => p
+            .Err(msg) => return problem(msg)
+        }
+        if parse_js(program.code) is .Err(msg) { return problem("Invalid bundle ($entry): $msg") }
+        let leaf = std.path.file_name(entry) ?? "index"
+        let ext = if opt.compile { "" } else { "js" }
+        let name = std.path.with_extension(leaf,ext) ?? return problem("Invalid entry $entry")
+        let path = if opt.out.is_empty() { std.path.join(opt.dir,name) } else { opt.out.clone() }
+        if !seen.insert(path.clone()) { return problem("Duplicate output: $path") }
+        outputs.push(move path)
+        append_args(mut files,program.files,0)
+        bundles.push(move program)
+    }
+    for path in outputs {
+        let absolute = std.sys.Fs.resolve(path) ?? path.clone()
+        if files.contains(absolute) { return problem("Refusing to overwrite source file $path") }
+    }
+    for i in 0..outputs.len() {
+        let path = outputs[i]
+        let code = bundles[i].code
+        if opt.compile {
+            let root = std.path.parent(bin_dir()) ?? "."
+            return compile_native(root,code,path)
+        }
+        if (try save_bundle(path,code)) is .Err(e) { return problem("$path: ${e.kind.message()}") }
+        let _ = print_line("Built $path (${code.len()} bytes)")
+    }
+    0
+}

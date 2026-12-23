@@ -1,0 +1,605 @@
+namespace pulse
+
+// Handles index a per-program table. Reactions are always queued, even for
+// promises which had already settled when .then() was called.
+priv struct Job {
+    kind: str
+    target: u64 = 0
+    ok: Val = .Undef
+    err: Val = .Undef
+    input: Val = .Undef
+    rejected: bool = false
+    index: u64 = 0
+}
+
+priv struct Pending {
+    handle: Val
+    done: bool = false
+    locked: bool = false
+    rejected: bool = false
+    observed: bool = false
+    result: Val = .Undef
+    reactions: Vec<Job> = []
+    remaining: u64 = 0
+    slots: Vec<Val> = []
+}
+
+priv struct Alarm {
+    id: u64
+    due: u64
+    interval: u64 = 0
+    frame: bool = false
+    callback: Val
+    args: Vec<Val>
+}
+
+pub struct EventLoop {
+    promises: Vec<Pending> = []
+    queue: Vec<Job> = []
+    head: u64 = 0
+    timers: Vec<Alarm> = []
+    ticks: Vec<Vec<Val>> = []
+    next_id: u64 = 1
+    tasks: Map<u64, AsyncTask> = Map.new()
+}
+
+// Each unfinished node stores results of its completed children. On resume
+// only the path to the suspended await is entered again. Completed statements,
+// calls and expressions are never executed twice.
+priv struct EvalFrame {
+    scope: u64
+    seen: Vec<Result<Val,Fault>> = []
+    cursor: u64 = 0
+    replay: bool = false
+}
+
+pub struct AsyncTrace {
+    active: bool = false
+    frames: Vec<EvalFrame> = []
+    level: u64 = 0
+    resume: Option<Result<Val,Fault>> = .None
+}
+
+priv struct AsyncTask {
+    scope: u64
+    body: Js
+    trace: AsyncTrace = AsyncTrace { active: true }
+}
+
+pub fn contains_await(node: Js) -> bool {
+    if node.kind == "fn" { return false }
+    if node.kind == "unary" && node.text == "await" { return true }
+    for child in node.children {
+        if contains_await(child) { return true }
+    }
+    false
+}
+
+pub fn Machine.error_value(mut vm: Machine, name: str, msg: str) -> Val {
+    let error = Cell {tag:"error"}
+    error.fields.insert("name",.Str(name.clone()))
+    error.fields.insert("message",.Str(msg.clone()))
+    vm.alloc(move error)
+}
+
+pub fn Machine.fault_value(mut vm: Machine, e: Fault) -> Val {
+    if e.value is .Undef && e.msg != "undefined" { return vm.error_value("Error",e.msg) }
+    e.value.clone()
+}
+
+priv fn rejected_value(vm: Machine, reason: Val) -> Fault {
+    Fault { msg: vm.display(reason), value: reason.clone() }
+}
+
+priv fn Machine.promise_id(vm: Machine, value: Val) -> Option<u64> {
+    let .Obj(i) = value else { return .None }
+    if vm.heap[i].tag == "promise" { return .Some(vm.heap[i].promise) }
+    .None
+}
+
+priv fn Machine.new_promise(mut vm: Machine) -> u64 {
+    let id = vm.events.promises.len()
+    let handle = vm.alloc(Cell {tag:"promise",promise:id})
+    vm.events.promises.push(Pending {handle:move handle})
+    id
+}
+
+priv fn Machine.handle(vm: Machine, id: u64) -> Val {
+    vm.events.promises[id].handle.clone()
+}
+
+priv fn Machine.listen(mut vm: Machine, id: u64, move job: Job) {
+    vm.events.promises[id].observed = true
+    if vm.events.promises[id].done {
+        job.input = vm.events.promises[id].result.clone()
+        job.rejected = vm.events.promises[id].rejected
+        vm.events.queue.push(move job)
+    } else {
+        vm.events.promises[id].reactions.push(move job)
+    }
+}
+
+priv fn Machine.finish_promise(mut vm: Machine, id: u64, reject: bool, move value: Val) {
+    if vm.events.promises[id].done { return }
+    vm.events.promises[id].done = true
+    vm.events.promises[id].rejected = reject
+    let listeners = std.mem.replace(mut vm.events.promises[id].reactions, [])
+    for job in move listeners {
+        job.input = value.clone()
+        job.rejected = reject
+        vm.events.queue.push(move job)
+    }
+    vm.events.promises[id].result = move value
+}
+
+pub fn Machine.resolve_once(mut vm: Machine, id: u64, reject: bool, move value: Val) {
+    if vm.events.promises[id].locked || vm.events.promises[id].done { return }
+    vm.events.promises[id].locked = true
+    if !reject {
+        if vm.promise_id(value) is .Some(other) {
+            if other == id {
+                let reason = vm.error_value("TypeError","A promise cannot resolve to itself")
+                vm.finish_promise(id,true,move reason)
+            } else {
+                vm.events.queue.push(Job {kind:"adopt",target:id,index:other})
+            }
+            return
+        }
+        if value is .Obj(_) {
+            let then = vm.get_prop(value,"then")
+            if then is .Func(_) | .Native(_) {
+                vm.events.queue.push(Job {kind:"thenable",target:id,ok:move then,input:move value})
+                return
+            }
+        }
+    }
+    vm.finish_promise(id,reject,move value)
+}
+
+priv fn Machine.as_promise(mut vm: Machine, value: Val) -> u64 {
+    if vm.promise_id(value) is .Some(id) { return id }
+    let id = vm.new_promise()
+    vm.resolve_once(id,false,value.clone())
+    id
+}
+
+priv fn Machine.forward_fault(mut vm: Machine, id: u64, error: Fault) fails { Fault } {
+    if error.kind == "exit" { fail error.clone() }
+    let reason = vm.fault_value(error)
+    vm.resolve_once(id,true,move reason)
+}
+
+priv fn Machine.executor(mut vm: Machine, id: u64, callback: Val, receiver: Val)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let callbacks: Vec<Val> = [.Resolver {id,reject:false}, .Resolver {id,reject:true}]
+    if (try vm.call(callback,receiver,callbacks)) is .Err(e) { vm.forward_fault(id,e)? }
+}
+
+priv fn Machine.group_promises(mut vm: Machine, name: str, input: Val) -> Val {
+    let id = vm.new_promise()
+    let items = match (try vm.iter_values(input)) {
+        .Ok(xs) => xs
+        .Err(_) => {
+            let reason = vm.error_value("TypeError","Expected an iterable")
+            vm.finish_promise(id,true,move reason)
+            return vm.handle(id)
+        }
+    }
+    vm.events.promises[id].remaining = items.len()
+    for i in 0..items.len() {
+        vm.events.promises[id].slots.push(.Undef)
+        let source = vm.as_promise(items[i])
+        vm.listen(source,Job {kind:name.clone(),target:id,index:i})
+    }
+    if items.is_empty() && name != "Promise.race" { vm.finish_group(id,name) }
+    vm.handle(id)
+}
+
+priv fn Machine.finish_group(mut vm: Machine, id: u64, kind: str) {
+    let entries = std.mem.replace(mut vm.events.promises[id].slots, [])
+    let result = vm.array(move entries)
+    if kind == "Promise.any" {
+        let error = Cell {tag:"error"}
+        error.fields.insert("name",.Str("AggregateError"))
+        error.fields.insert("message",.Str("All promises were rejected"))
+        error.fields.insert("errors",move result)
+        let reason = vm.alloc(move error)
+        vm.finish_promise(id,true,move reason)
+    } else {
+        vm.finish_promise(id,false,move result)
+    }
+}
+
+priv fn Machine.group_step(mut vm: Machine, job: Job) {
+    let id = job.target
+    if vm.events.promises[id].done { return }
+    if job.kind == "Promise.race" || (job.kind == "Promise.any" && !job.rejected) ||
+        (job.kind == "Promise.all" && job.rejected) {
+        vm.finish_promise(id,job.rejected,job.input.clone())
+        return
+    }
+    let result = if job.kind == "Promise.allSettled" {
+        let obj = Cell {}
+        obj.fields.insert("status",.Str(if job.rejected { "rejected" } else { "fulfilled" }))
+        obj.fields.insert(if job.rejected { "reason" } else { "value" },job.input.clone())
+        vm.alloc(move obj)
+    } else { job.input.clone() }
+    vm.events.promises[id].slots[job.index] = move result
+    vm.events.promises[id].remaining -= 1
+    if vm.events.promises[id].remaining == 0 { vm.finish_group(id,job.kind) }
+}
+
+priv fn Machine.alarm(mut vm: Machine, callback: Val, delay: Val, move args: Vec<Val>) -> Val needs { std.sys.Clock } {
+    let id = vm.events.next_id
+    vm.events.next_id += 1
+    let ms = std.num.clamp(delay.number().to_i32_sat().to_i64(),0,2147483647)
+    let due = std.sys.Clock.now() + ms.to_u64() * 1000000
+    vm.events.timers.push(Alarm {id,due,callback:callback.clone(),args:move args})
+    .Num(id.to_f64())
+}
+
+pub fn Machine.promise_api(mut vm: Machine, name: str, receiver: Val, args: Vec<Val>) -> Val
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let a = argument(args,0)
+    let b = argument(args,1)
+    match name {
+        "Promise" => {
+            if a.js_type() != "function" { fail Fault {msg:"Promise executor must be a function"} }
+            let id = vm.new_promise()
+            vm.executor(id,a,.Undef)?
+            vm.handle(id)
+        }
+        "Promise.resolve" => {
+            let id = vm.as_promise(a)
+            vm.handle(id)
+        }
+        "Promise.reject" => {
+            let id = vm.new_promise()
+            vm.finish_promise(id,true,move a)
+            vm.handle(id)
+        }
+        "Promise.all" | "Promise.race" | "Promise.allSettled" | "Promise.any" => vm.group_promises(name,a)
+        "Promise.withResolvers" => {
+            let id = vm.new_promise()
+            let result = Cell {}
+            result.fields.insert("promise",vm.handle(id))
+            result.fields.insert("resolve",.Resolver {id,reject:false})
+            result.fields.insert("reject",.Resolver {id,reject:true})
+            vm.alloc(move result)
+        }
+        "promise.then" | "promise.catch" | "promise.finally" => {
+            let .Some(source) = vm.promise_id(receiver) else { fail Fault {msg:"Expected a Promise receiver"} }
+            let id = vm.new_promise()
+            let job = match name {
+                "promise.catch" => Job {kind:"chain",target:id,err:move a}
+                "promise.finally" => Job {kind:"finally",target:id,ok:move a}
+                _ => Job {kind:"chain",target:id,ok:move a,err:move b}
+            }
+            vm.listen(source,move job)
+            vm.handle(id)
+        }
+        "queueMicrotask" => {
+            if a.js_type() != "function" { fail Fault {msg:"Expected a microtask callback"} }
+            vm.events.queue.push(Job {kind:"microtask",ok:move a})
+            .Undef
+        }
+        "process.nextTick" => {
+            if a.js_type() != "function" { fail Fault {msg:"Expected a nextTick callback"} }
+            vm.events.ticks.push(args.clone())
+            .Undef
+        }
+        "timers.promises.setTimeout" | "timers.promises.setImmediate" => {
+            let id = vm.new_promise()
+            let immediate = name == "timers.promises.setImmediate"
+            let payload = if immediate { a.clone() } else { b }
+            let _ = vm.alarm(.Resolver {id,reject:false},if immediate { .Num(0.0) } else { a },[move payload])
+            vm.handle(id)
+        }
+        "requestAnimationFrame" => {
+            if a.js_type() != "function" { fail Fault {msg:"Expected a frame callback"} }
+            let handle = vm.alarm(a,.Num(16.0),[])
+            let pos = vm.events.timers.len()-1
+            vm.events.timers[pos].frame = true
+            handle
+        }
+        "setImmediate" => {
+            if a.js_type() != "function" { fail Fault {msg:"Expected a callback"} }
+            vm.alarm(a,.Num(0.0),args.slice(1,args.len()))
+        }
+        "setInterval" | "setTimeout" => {
+            if a.js_type() != "function" { fail Fault {msg:"Expected a timeout callback"} }
+            let rest = if args.len() > 2 { args.slice(2,args.len()) } else { [] }
+            let handle = vm.alarm(a,b,move rest)
+            if name == "setInterval" {
+                let pos = vm.events.timers.len()-1
+                vm.events.timers[pos].interval = std.num.clamp(b.number().to_i32_sat().to_i64(),1,2147483647).to_u64() * 1000000
+            }
+            handle
+        }
+        "clearInterval" | "clearImmediate" | "clearTimeout" => {
+            for i in 0..vm.events.timers.len() {
+                if vm.events.timers[i].id.to_f64() == a.number() {
+                    let _ = vm.events.timers.try_remove(i)
+                    break
+                }
+            }
+            .Undef
+        }
+        "Pulse.sleep" => {
+            let id = vm.new_promise()
+            let _ = vm.alarm(.Resolver {id,reject:false},a,[])
+            vm.handle(id)
+        }
+        _ => fail Fault {msg:"Unsupported API '$name'"}
+    }
+}
+
+pub fn Machine.replaying(vm: Machine) -> bool {
+    vm.trace.active && vm.trace.level > 0 && vm.trace.frames[vm.trace.level-1].replay
+}
+
+pub fn Machine.traced(mut vm: Machine, scope: u64, node: Js) -> Val
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let depth = vm.trace.level
+    if depth > 0 {
+        let pos = vm.trace.frames[depth-1].cursor
+        vm.trace.frames[depth-1].cursor += 1
+        if pos < vm.trace.frames[depth-1].seen.len() {
+            return match vm.trace.frames[depth-1].seen[pos] {
+                .Ok(v) => v.clone()
+                .Err(e) => fail e.clone()
+            }
+        }
+    }
+    let outcome = if !contains_await(node) {
+        vm.trace.active = false
+        let result = try vm.eval(scope,node)
+        vm.trace.active = true
+        result
+    } else {
+        if depth == vm.trace.frames.len() {
+            let active = scope
+            if node.kind is "block" | "for" | "of" | "try" {
+                active = vm.scopes.len()
+                vm.scopes.push(Scope { parent:scope, captured:true })
+            }
+            vm.trace.frames.push(EvalFrame {scope:active})
+        }
+        vm.trace.level += 1
+        let active = vm.trace.frames[depth].scope
+        let result = try vm.step(active,node)
+        vm.trace.level -= 1
+        if result is .Err(e) {
+            if e.kind == "suspend" { fail e.clone() }
+        }
+        let _ = vm.trace.frames.pop() ?? fail Fault {msg:"Missing async evaluation frame"}
+        result
+    }
+    if depth > 0 { vm.trace.frames[depth-1].seen.push(outcome.clone()) }
+    match outcome {
+        .Ok(v) => v.clone()
+        .Err(e) if e.line == 0 && e.kind == "error" => fail Fault {line:node.line,..e.clone()}
+        .Err(e) => fail e.clone()
+    }
+}
+
+pub fn Machine.await_value(mut vm: Machine, value: Val) -> Val
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if !vm.trace.active {
+        let source = vm.as_promise(value)
+        let barrier = vm.new_promise()
+        vm.listen(source,Job {kind:"forward",target:barrier})
+        return vm.wait_result(vm.handle(barrier))?
+    }
+    if std.mem.replace(mut vm.trace.resume,.None) is .Some(input) {
+        return match input { .Ok(v) => v, .Err(e) => fail e }
+    }
+    fail Fault {kind:"suspend", value:value.clone()}
+}
+
+priv fn Machine.advance_async(mut vm: Machine, id: u64, move task: AsyncTask)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    std.mem.swap(mut vm.trace,mut task.trace)
+    let result = try vm.eval(task.scope,task.body)
+    std.mem.swap(mut vm.trace,mut task.trace)
+    match result {
+        .Ok(_) => vm.resolve_once(id,false,.Undef)
+        .Err(e) if e.kind == "return" => vm.resolve_once(id,false,e.value)
+        .Err(e) if e.kind == "suspend" => {
+            let source = vm.as_promise(e.value)
+            vm.events.tasks.insert(id,move task)
+            vm.listen(source,Job {kind:"resume",target:id})
+        }
+        .Err(e) => vm.forward_fault(id,e)?
+    }
+}
+
+pub fn Machine.async_call(mut vm: Machine, scope: u64, body: Js) -> Val
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let id = vm.new_promise()
+    vm.advance_async(id,AsyncTask {scope,body:body.clone()})?
+    vm.handle(id)
+}
+
+priv fn Machine.run_job(mut vm: Machine, job: Job)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let id = job.target
+    match job.kind {
+        "forward" => vm.finish_promise(id,job.rejected,job.input.clone())
+        "adopt" => vm.listen(job.index,Job {kind:"forward",target:id})
+        "resolves" | "rejects" => {
+            match (try vm.run_matcher(job)) {
+                .Ok(_) => vm.finish_promise(id,false,.Undef)
+                .Err(e) => vm.forward_fault(id,e)?
+            }
+        }
+        "thenable" => {
+            let guard = vm.new_promise()
+            vm.listen(guard,Job {kind:"forward",target:id})
+            vm.executor(guard,job.ok,job.input)?
+        }
+        "resume" => {
+            let .Some(task) = vm.events.tasks.remove(id) else { return }
+            for f in mut task.trace.frames {
+                f.cursor = 0
+                f.replay = true
+            }
+            if job.rejected { task.trace.resume = .Some(.Err(rejected_value(vm,job.input))) }
+            else { task.trace.resume = .Some(.Ok(job.input.clone())) }
+            vm.advance_async(id,move task)?
+        }
+        "microtask" => { let _ = vm.call(job.ok,.Undef,[])? }
+        "cleanup" => {
+            if job.rejected { vm.finish_promise(id,true,job.input.clone()) }
+            else { vm.finish_promise(id,job.index == 1,job.ok.clone()) }
+        }
+        "chain" | "finally" => {
+            let cleanup = job.kind == "finally"
+            let cb = if job.rejected && !cleanup { job.err } else { job.ok }
+            if cb.js_type() != "function" {
+                vm.finish_promise(id,job.rejected,job.input.clone())
+                return
+            }
+            let args: Vec<Val> = if cleanup { [] } else { [job.input.clone()] }
+            match (try vm.call(cb,.Undef,args)) {
+                .Err(e) => vm.forward_fault(id,e)?
+                .Ok(v) if cleanup => {
+                    let source = vm.as_promise(v)
+                    vm.listen(source,Job {kind:"cleanup",target:id,ok:job.input.clone(),index:if job.rejected { 1 } else { 0 }})
+                }
+                .Ok(v) => vm.resolve_once(id,false,move v)
+            }
+        }
+        _ => vm.group_step(job)
+    }
+}
+
+// Drain microtasks before each timer. Timers scheduled for the same deadline
+// retain insertion order. No subprocess or OS-specific event loop is needed.
+pub fn Machine.next_job(mut vm: Machine) -> bool
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if !vm.events.ticks.is_empty() {
+        let args = vm.events.ticks.remove(0) ?? return false
+        let _ = vm.call(args[0],.Undef,args.slice(1,args.len()))?
+        return true
+    }
+    if vm.events.head < vm.events.queue.len() {
+        let job = vm.events.queue[vm.events.head].clone()
+        vm.events.head += 1
+        if vm.events.head == vm.events.queue.len() {
+            vm.events.head = 0
+            vm.events.queue.clear()
+        }
+        vm.run_job(job)?
+        return true
+    }
+    if vm.worker_turn()? { return true }
+    if vm.events.timers.is_empty() || !vm.worker_timer() { return false }
+    let first: u64 = 0
+    for i in 1..vm.events.timers.len() {
+        if vm.events.timers[i].due < vm.events.timers[first].due { first = i }
+    }
+    let timer = vm.events.timers.remove(first) ?? return false
+    let now = std.sys.Clock.now()
+    if timer.due > now {
+        let delay = std.time.nanos(timer.due-now)
+        if vm.threads.id == 0 { std.sys.Clock.sleep(delay) }
+        else {
+            // Awaiting a long timer in a worker must not delay terminate().
+            std.tasks.sleep(delay) catch {
+                std.tasks.Cancelled {..} => fail Fault {kind:"exit",value:.Num(1.0)}
+            }
+        }
+    }
+    if timer.interval > 0 {
+        timer.due = std.sys.Clock.now() + timer.interval
+        vm.events.timers.push(timer.clone())
+    }
+    if timer.frame {
+        let elapsed = std.sys.Clock.now()-vm.started
+        timer.args.push(.Num(elapsed.to_f64()/1000000.0))
+    }
+    let _ = vm.call(timer.callback,.Undef,timer.args)?
+    true
+}
+
+pub fn Machine.wait_result(mut vm: Machine, value: Val) -> Val
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let .Some(id) = vm.promise_id(value) else { return value.clone() }
+    vm.events.promises[id].observed = true
+    while !vm.events.promises[id].done {
+        if !vm.next_job()? { fail Fault {msg:"Promise remained pending with no scheduled work"} }
+    }
+    let result = vm.events.promises[id].result.clone()
+    if vm.events.promises[id].rejected { fail rejected_value(vm,result) }
+    result
+}
+
+pub fn Machine.drain_jobs(mut vm: Machine)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    while vm.next_job()? {}
+    for p in vm.events.promises {
+        if p.done && p.rejected && !p.observed {
+            fail Fault {msg:"Unhandled promise rejection: ${vm.display(p.result)}"}
+        }
+    }
+}
+
+pub fn Machine.execute(mut vm: Machine, tree: Js)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let _ = vm.eval(0,tree)?
+    vm.drain_jobs()?
+}
+
+pub fn Machine.run_case(mut vm: Machine, callback: Val)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let result = vm.call(callback,.Undef,[])?
+    let _ = vm.wait_result(result)?
+}
+
+// Async matchers return a Promise. Ordinary expect() calls allocate no extra
+// cells unless the actual value itself is a Promise.
+pub fn Machine.add_async_matchers(mut vm: Machine, mut positive: Cell, mut negative: Cell) {
+    let actual = positive.fields.lookup("actual") ?? .Undef
+    if vm.promise_id(actual).is_none() { return }
+    for mode in ["resolves","rejects"] {
+        let matcher = Cell {tag:"expect"}
+        matcher.fields.insert("actual",actual.clone())
+        matcher.fields.insert("mode",.Str(mode.clone()))
+        matcher.fields.insert("negative",.Bool(true))
+        let inverted = vm.alloc(matcher.clone())
+        negative.fields.insert(mode.clone(),inverted.clone())
+        matcher.fields.insert("negative",.Bool(false))
+        matcher.fields.insert("not",move inverted)
+        positive.fields.insert(mode.clone(),vm.alloc(move matcher))
+    }
+}
+
+pub fn Machine.async_matcher(mut vm: Machine, mode: str, actual: Val, name: str, expected: Val, neg: bool) -> Val fails { Fault } {
+    let .Some(source) = vm.promise_id(actual) else { fail Fault {msg:"Expected a Promise"} }
+    let id = vm.new_promise()
+    vm.listen(source,Job {
+        kind:mode.clone(), target:id, index: if neg {1} else {0},
+        ok:.Str(name.clone()), err:expected.clone()
+    })
+    vm.handle(id)
+}
+
+priv fn Machine.run_matcher(mut vm: Machine, job: Job)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if (job.kind == "rejects") != job.rejected {
+        fail Fault {msg:"Assertion failed: expected a promise that ${job.kind}"}
+    }
+    let name = vm.display(job.ok)
+    let neg = job.index == 1
+    if job.rejected && name == "expect.toThrow" {
+        let ok = job.err is .Undef || vm.display(job.input).contains(vm.display(job.err))
+        if ok == neg { fail Fault {msg:"Rejected with ${vm.display(job.input)}"} }
+        return
+    }
+    let matcher = Cell {tag:"expect"}
+    matcher.fields.insert("actual",job.input.clone())
+    matcher.fields.insert("negative",.Bool(neg))
+    let receiver = vm.alloc(move matcher)
+    let _ = vm.check_match(name,receiver,[job.err.clone()])?
+}

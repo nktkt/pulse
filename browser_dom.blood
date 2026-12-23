@@ -1,0 +1,67 @@
+namespace pulse
+
+pub fn Layout.hit(l:Layout,vm:Machine,x:f64,y:f64) -> Val {
+    if x < 0.0 || y < 0.0 || x >= vm.dom.vw || y >= vm.dom.vh { return .Null }
+    let k = l.boxes.len()
+    while k > 0 {
+        k -= 1
+        let box = l.boxes[k]
+        if box.clip.contains(x,y) && x >= box.x && x < box.x+box.w && y >= box.y && y < box.y+box.h {
+            if l.styles[box.id].val("pointer-events") == "none" || l.styles[box.id].val("visibility") == "hidden" { continue }
+            let node = vm.dom.nodes[box.id]
+            if node.tag == "#text" && node.parent is .Some(p) { return vm.dom.nodes[p].value.clone() }
+            return node.value.clone()
+        }
+    }
+    .Null
+}
+
+priv fn css_js_name(name:str) -> str {
+    let strval = ""
+    let upper = false
+    for c in name.chars() {
+        if c == 45 { upper = true; continue }
+        if upper && c >= 97 && c <= 122 { std.text.push_char(mut strval,std.text.Char(c-32)) }
+        else { std.text.push_char(mut strval,c) }
+        upper = false
+    }
+    strval
+}
+
+pub fn Machine.geometry(mut vm:Machine,name:str,receiver:Val,args:Vec<Val>) -> Val needs {std.sys.Fs} fails {Fault} {
+    let a = argument(args,0)
+    if name == "DOM.getPropertyValue" { return vm.get_prop(receiver,css_js_name(vm.display(a))) }
+    let target = if name == "DOM.getComputedStyle" { a.clone() } else { receiver.clone() }
+    let fonts = system_fonts()
+    let w = vm.dom.vw
+    let h = vm.dom.vh
+    let layout = browser_layout(vm,fonts,w,h,vm.dom.external_css)?
+    if name == "DOM.elementFromPoint" {
+        return layout.hit(vm,a.number(),argument(args,1).number())
+    }
+    let id = node_id(vm,target)?
+    let bounds = PaintBox {id,x:0.0,y:0.0}
+    for item in layout.boxes { if item.id == id { bounds = item.clone(); break } }
+    let obj = Cell {}
+    if name == "DOM.getComputedStyle" {
+        let s = layout.styles[id]
+        for key in s.props.keys_view() { obj.fields.insert(css_js_name(key),.Str(s.val(key))) }
+        obj.fields.insert("getPropertyValue",.Native("DOM.getPropertyValue"))
+        obj.fields.insert("fontSize",.Str("${js_num_text(s.font)}px"))
+        obj.fields.insert("lineHeight",.Str("${js_num_text(s.line)}px"))
+        obj.fields.insert("display",.Str(s.display.clone()))
+        obj.fields.insert("width",.Str("${js_num_text(bounds.w)}px"))
+        obj.fields.insert("height",.Str("${js_num_text(bounds.h)}px"))
+        obj.fields.insert("color",.Str("rgb(${s.color >> 24}, ${(s.color >> 16) & 255}, ${(s.color >> 8) & 255})"))
+    } else {
+        obj.fields.insert("x",.Num(bounds.x))
+        obj.fields.insert("y",.Num(bounds.y))
+        obj.fields.insert("left",.Num(bounds.x))
+        obj.fields.insert("top",.Num(bounds.y))
+        obj.fields.insert("width",.Num(bounds.w))
+        obj.fields.insert("height",.Num(bounds.h))
+        obj.fields.insert("right",.Num(bounds.x+bounds.w))
+        obj.fields.insert("bottom",.Num(bounds.y+bounds.h))
+    }
+    vm.alloc(move obj)
+}

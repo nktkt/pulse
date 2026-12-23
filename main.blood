@@ -1,0 +1,60 @@
+namespace pulse
+
+priv fn help() -> str {
+    """
+    Pulse $VERSION   ·   JS, TS, JSX and TSX in Blood
+
+      pulse init [dir]                        Create a TypeScript project
+      pulse [run] [--watch] <file> [args...]  Execute a source file
+      pulse run [script] [args...]            List or run package.json scripts
+      pulse -e <code>                         Run an expression or program
+      pulse -                                 Read a UTF-8 program from stdin
+      pulse render <html | js | tsx> -o PNG   Render a local page without a browser
+        --width 1024 --height 720 --css file --click selector|x,y --scripts
+      pulse test [file | dir] [-t text]       Run tests, optionally with --watch
+      pulse build <entry...> [--minify]       Write a JS bundle to dist/
+        --outdir <dir>  --outfile <file>  -o <file>  --watch
+      pulse build <entry> --compile -o <app>  Embed the program with the Blood compiler
+      pulse add [-D] <pkg[@version] | ./dir>  Install from public npm or link a directory
+      pulse remove <name>                     Unlink a managed package
+      pulse install [--offline]               Restore package.json dependencies
+      pulse ci [--offline]                    Restore and verify against pulse.lock
+        ci is equivalent to install --frozen-lockfile
+      pulse x <bin> [args...]                 Run an installed JS/TS tool
+
+    Built-in React DOM and Node.js API subsets. See README.md for supported APIs.
+    """
+}
+
+pub fn dispatch(args: Vec<str>, depth: u64) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks, std.sys.Net, std.sys.Process, Registry } {
+    if depth > 12 { return problem("Package script recursion limit exceeded") }
+    if args.is_empty() { return print_line(help()) }
+    let cmd = args[0]
+    let rest = args.slice(1,args.len())
+    if rest.len() == 1 && rest[0] == "--help" && (cmd is "init" | "run" | "test" | "build" | "native" | "install" | "i" | "ci" | "add" | "remove" | "render") {
+        return print_line(help())
+    }
+    match cmd {
+        "help" | "--help" | "-h" => print_line(help())
+        "-v" | "--version" => print_line(VERSION)
+        "init" => {
+            let dir = rest.get_cloned(0) ?? "."
+            if rest.len() > 1 || dir.starts_with("-") || dir.is_empty() { return problem("Usage: pulse init [dir]") }
+            init_project(dir)
+        }
+        "run" | "native" => run_entry(rest,depth)
+        "render" => run_render(rest)
+        "build" => run_build(rest)
+        "test" => run_tests(rest)
+        "ci" | "install" | "i" | "add" | "remove" => package_command(cmd,rest)
+        "x" => run_tool(rest)
+        _ => run_entry(args,depth)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), Registry.Public } {
+        dispatch(std.os.args(),0)
+    }
+}

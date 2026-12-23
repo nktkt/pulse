@@ -1,0 +1,279 @@
+namespace pulse
+
+// CPU renderer. Coordinates are in CSS pixels. Clipping happens before any
+// integer pixel indexing. Store straight RGBA, composited over a white page.
+priv struct Canvas {
+    clip:Clip = Clip {}
+    w: u64
+    h: u64
+    pixels: Vec<u8>
+}
+
+priv fn Canvas.blend(mut surface:Canvas,x:u64,y:u64,ink:u32,coverage:f64) {
+    if !surface.clip.contains(x.to_f64()+0.5,y.to_f64()+0.5) { return }
+    let alpha = (ink & 255).to_f64()*std.num.clamp(coverage,0.0,1.0)
+    if alpha <= 0.0 { return }
+    let p = (y*surface.w+x)*4
+    for j in 0..3 {
+        let channel = ((ink >> (24-8*j).to_u32()) & 255).to_f64()
+        let dst = surface.pixels[p+j].to_f64()
+        surface.pixels[p+j] = (dst+(channel-dst)*alpha/255.0).round().to_u8()
+    }
+}
+
+priv fn bound_px(x:f64,max:u64) -> u64 { std.num.clamp(x,0.0,max.to_f64()).to_u64() }
+
+priv fn Canvas.rect(mut surface:Canvas,x:f64,y:f64,w:f64,h:f64,r:f64,color:u32,stroke:f64 = 0.0) {
+    if (color & 255) == 0 || w <= 0.0 || h <= 0.0 { return }
+    let radius = std.num.clamp(r,0.0,std.num.min(w,h)/2.0)
+    for row in bound_px(y.floor(),surface.h)..bound_px((y+h).ceil(),surface.h) {
+        let cy = row.to_f64()+0.5
+        let dy = std.num.max(0.0,std.num.max(y+radius-cy,cy-(y+h-radius)))
+        let pad = radius-(std.num.max(0.0,radius*radius-dy*dy)).sqrt()
+        let left = x+pad
+        let right = x+w-pad
+        let vy = std.num.min(1.0,std.num.min(cy-y+0.5,y+h-cy+0.5))
+        let inside = std.num.max(0.0,radius-stroke)
+        let inset = stroke+inside-(std.num.max(0.0,inside*inside-dy*dy)).sqrt()
+        for col in bound_px(left.floor(),surface.w)..bound_px(right.ceil(),surface.w) {
+            let cx = col.to_f64()
+            let coverage = vy*std.num.min(1.0,std.num.min(cx+1.0-left,right-cx))
+            if stroke>0.0 {
+                let v = std.num.clamp(std.num.min(cy-y+0.5,y+h-cy+0.5)-stroke,0.0,1.0)
+                let u = std.num.clamp(std.num.min(cx+1.0-x,x+w-cx)-inset,0.0,1.0)
+                coverage -= u*v
+            }
+            surface.blend(col,row,color,coverage)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Dot { x:f64, y:f64, on:bool = true }
+@derive(Copy)
+priv struct Edge { a:Dot, b:Dot }
+
+priv fn midpoint(a:Dot,b:Dot) -> Dot { Dot { x:(a.x+b.x)/2.0, y:(a.y+b.y)/2.0 } }
+
+// TrueType adjacent off-curve control points imply an on-curve midpoint.
+priv fn contour(mut edges: Vec<Edge>,points:Vec<Dot>,first:u64,last:u64) {
+    let start = points[first]
+    if !start.on { start = if points[last].on { points[last] } else { midpoint(start,points[last]) } }
+    let from = start
+    let next = first
+    while next <= last {
+        let p = points[next]
+        next += 1
+        if p.on {
+            if p.y != from.y { edges.push(Edge {a:from,b:p}) }
+            from = p
+            continue
+        }
+        let end = if next <= last { points[next] } else { start }
+        if !end.on { end = midpoint(p,end) } else { next += 1 }
+        let src = from
+        let steps:u64 = if (src.x-end.x).abs()+(src.y-end.y).abs() > 20.0 { 12 } else { 5 }
+        for i in 1..=steps {
+            let t = i.to_f64()/steps.to_f64()
+            let u = 1.0-t
+            let to = Dot {x:src.x*u*u+2.0*p.x*u*t+end.x*t*t,y:src.y*u*u+2.0*p.y*u*t+end.y*t*t}
+            if from.y != to.y { edges.push(Edge {a:from,b:to}) }
+            from = to
+        }
+    }
+    if from.y != start.y { edges.push(Edge {a:from,b:start}) }
+}
+
+priv fn glyph_edges(f:Typeface,gid:u64,x:f64,y:f64,scale:f64,mut edges:Vec<Edge>,depth:u64) {
+    if depth > 6 || gid >= f.glyphs || edges.len() > 24000 { return }
+    let begin = f.offset(gid)
+    let stop = f.offset(gid+1)
+    if stop <= begin+10 || stop > f.data.len() { return }
+    let n = be16(f.data,begin)
+    let pos = begin+10
+    if n >= 32768 {
+        // Translated component glyphs, e.g. accents.
+        while pos+6 <= stop {
+            let flags = be16(f.data,pos)
+            let part = be16(f.data,pos+2)
+            pos += 4
+            if (flags & 2) == 0 { return }
+            let wide = (flags & 1) != 0
+            let dx = if wide { signed_short(f.data,pos) } else { ((f.data[pos].to_i64()+128)%256).to_f64()-128.0 }
+            let dy = if wide { signed_short(f.data,pos+2) } else { ((f.data[pos+1].to_i64()+128)%256).to_f64()-128.0 }
+            pos += if wide { 4 } else { 2 }
+            let factor = 1.0
+            if (flags & 8) != 0 { factor = signed_short(f.data,pos)/16384.0; pos += 2 }
+            if (flags & 192) != 0 { return }
+            glyph_edges(f,part,x+dx*scale,y-dy*scale,scale*factor,mut edges,depth+1)
+            if (flags & 32) == 0 { break }
+        }
+        return
+    }
+    if n == 0 || n > 1024 || pos+2*n+2 > stop { return }
+    let count = be16(f.data,pos+2*n-2)+1
+    if count > 8192 { return }
+    let ends = pos
+    pos += 2*n
+    pos += 2+be16(f.data,pos)
+    let flags:Vec<u8> = []
+    while flags.len() < count {
+        if pos >= stop { return }
+        let flag = f.data[pos]
+        pos += 1
+        flags.push(flag)
+        if (flag & 8) != 0 {
+            if pos >= stop { return }
+            for _ in 0..f.data[pos].to_u64() { flags.push(flag) }
+            pos += 1
+        }
+    }
+    let points:Vec<Dot> = []
+    for axis in 0..2 {
+        let short:u8 = if axis == 0 { 2 } else { 4 }
+        let same:u8 = if axis == 0 { 16 } else { 32 }
+        let value = 0.0
+        for i in 0..count {
+            let flag = flags[i]
+            if (flag & short) != 0 {
+                if pos >= stop { return }
+                let d = f.data[pos].to_f64()
+                pos += 1
+                value += if (flag & same) == 0 { -d } else { d }
+            } else if (flag & same) == 0 {
+                if pos+2 > stop { return }
+                value += signed_short(f.data,pos)
+                pos += 2
+            }
+            if axis == 0 { points.push(Dot {x:x+value*scale,y:0.0,on:(flag & 1)!=0}) }
+            else { points[i].y = y-value*scale }
+        }
+    }
+    let first:u64 = 0
+    for i in 0..n {
+        let last = be16(f.data,ends+2*i)
+        if last >= count || last < first { return }
+        contour(mut edges,points,first,last)
+        first = last+1
+    }
+}
+
+// Resolve four vertical subscanlines, accumulating exact horizontal coverage.
+priv fn Canvas.letter(mut surface:Canvas,edges:Vec<Edge>,ink:u32) {
+    if edges.is_empty() { return }
+    let x0 = surface.w.to_f64()
+    let x1 = 0.0
+    let y0 = surface.h.to_f64()
+    let y1 = 0.0
+    for edge in edges {
+        x0 = std.num.min(x0,std.num.min(edge.a.x,edge.b.x))
+        x1 = std.num.max(x1,std.num.max(edge.a.x,edge.b.x))
+        y0 = std.num.min(y0,std.num.min(edge.a.y,edge.b.y))
+        y1 = std.num.max(y1,std.num.max(edge.a.y,edge.b.y))
+    }
+    let left = bound_px(x0.floor(),surface.w)
+    let right = bound_px(x1.ceil(),surface.w)
+    if right <= left { return }
+    let coverage: Vec<f64> = Vec.filled(right-left,0.0)
+    let cuts:Vec<f64> = []
+    for row in bound_px(y0.floor(),surface.h)..bound_px(y1.ceil(),surface.h) {
+        for sub in 0..4 {
+            let cy = row.to_f64()+(sub.to_f64()+0.5)/4.0
+            cuts.clear()
+            for edge in edges {
+                if (edge.a.y > cy) == (edge.b.y > cy) { continue }
+                let x = edge.a.x+(cy-edge.a.y)*(edge.b.x-edge.a.x)/(edge.b.y-edge.a.y)
+                cuts.push(x)
+            }
+            cuts.sort_by { a,b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+            for j in 0..cuts.len()/2 {
+                let a = cuts[2*j]
+                let b = cuts[2*j+1]
+                for sx in std.num.max(left,bound_px(a.floor(),right))..bound_px(b.ceil(),right) {
+                    let tx = sx.to_f64()
+                    coverage[sx-left] += std.num.max(0.0,std.num.min(b,tx+1.0)-std.num.max(a,tx))*0.25
+                }
+            }
+        }
+        for i in 0..coverage.len() {
+            if coverage[i] > 0.0 { surface.blend(left+i,row,ink,coverage[i]); coverage[i] = 0.0 }
+        }
+    }
+}
+
+priv fn Canvas.text(mut surface:Canvas,fonts:Fonts,text:str,left:f64,baseline:f64,size:f64,bold:bool,ink:u32) {
+    let x = left
+    let edges:Vec<Edge> = []
+    for c in text.chars() {
+        let f = fonts.face(c,bold)
+        let gid = f.glyph(c)
+        if x >= surface.w.to_f64() { break }
+        if x >= -size*2.0 {
+            edges.clear()
+            glyph_edges(f,gid,x,baseline,size/f.em,mut edges,0)
+            surface.letter(edges,ink)
+        }
+        x += f.advance(gid,size)
+    }
+}
+
+
+// Image assets are limited to regular files within the page directory.
+// There is no automatic fetching of remote resources.
+pub fn local_asset(base:str,src:str) -> Option<str> needs {std.sys.Fs} {
+    if src.is_empty() || src.starts_with("/") || src.contains(":") || src.contains("..") { return .None }
+    let path = std.sys.Fs.resolve(std.path.join(base,src)) ?? return .None
+    let relative = std.path.relative(base,path)
+    if relative.starts_with("../") || relative == ".." || relative.starts_with("/") { return .None }
+    .Some(move path)
+}
+
+priv fn Canvas.asset(mut surface:Canvas,base:str,src:str,box:PaintBox) needs {std.sys.Fs} {
+    let path = local_asset(base,src) ?? return
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,16777216) ?? return
+    let data = image.decode(bytes,image.Caps {max_pixels:8388608}) ?? return
+    if box.w < 1.0 || box.h < 1.0 || data.w == 0 || data.h == 0 { return }
+    for y in bound_px(box.y.ceil(),surface.h)..bound_px((box.y+box.h).ceil(),surface.h) {
+        let dy = std.num.min(data.h.to_u64()-1,((y.to_f64()-box.y)*data.h.to_f64()/box.h).to_u64())
+        for x in bound_px(box.x.ceil(),surface.w)..bound_px((box.x+box.w).ceil(),surface.w) {
+            let dx = std.num.min(data.w.to_u64()-1,((x.to_f64()-box.x)*data.w.to_f64()/box.w).to_u64())
+            let ink = be32(data.pixels,(dy*data.w.to_u64()+dx)*4).to_u32()
+            surface.blend(x,y,ink,1.0)
+        }
+    }
+}
+
+pub fn browser_png(vm:Machine,fonts:Fonts,l:Layout,w:u64,h:u64,base:str) -> Vec<u8> needs {std.sys.Fs} fails {Fault} {
+    let surface = Canvas {w,h,pixels:Vec.filled(w*h*4,255)}
+    // HTML propagates the body background onto an otherwise transparent canvas.
+    let body = vm.get_prop(vm.dom.document,"body")
+    if dom_id(vm,body) is .Some(id) {
+        let bg = css_ink(l.styles[id].val("background-color"))
+        surface.rect(0.0,0.0,w.to_f64(),h.to_f64(),0.0,bg)
+    }
+    for box in l.boxes {
+        if box.y+box.h <= 0.0 || box.y >= h.to_f64() || box.x >= w.to_f64() || box.x+box.w <= 0.0 { continue }
+        surface.clip = box.clip
+        let s = l.styles[box.id]
+        if s.val("visibility") == "hidden" { continue }
+        if !box.text.is_empty() {
+            let baseline = box.y+(box.h-s.font)*0.5+s.font*0.84
+            surface.text(fonts,box.text,box.x,baseline,s.font,s.bold,s.color)
+            continue
+        }
+        let radius = s.len_px("border-radius",std.num.min(box.w,box.h))
+        let border = border_width(s,box.w)
+        let bg = css_ink(s.val("background-color"))
+        surface.rect(box.x,box.y,box.w,box.h,radius,bg)
+        if border > 0.0 {
+            let ink = css_ink(s.val("border-color"),s.color)
+            surface.rect(box.x,box.y,box.w,box.h,radius,ink,border)
+        }
+        if vm.dom.nodes[box.id].tag == "img" {
+            let src = vm.display(vm.dom.nodes[box.id].attrs.lookup("src") ?? .Undef)
+            surface.asset(base,src,box)
+        }
+    }
+    let img = image.Image {w:w.to_u32(),h:h.to_u32(),pixels:surface.pixels}
+    image.png_encode(img) ?? fail Fault {msg:"Cannot encode rendered PNG"}
+}

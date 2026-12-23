@@ -1,0 +1,227 @@
+namespace pulse
+
+pub struct Program {
+    code: str
+    files: Vec<str>
+}
+
+priv struct LinkedModule {
+    path: str
+    root: Js
+    links: Map<str, u64>
+    names: Set<str>
+    common: bool
+    paths: bool = false
+    common_imports: Set<str>
+    cjs_refs: Map<str, str>
+}
+
+priv struct ModuleGraph {
+    order: Vec<LinkedModule> = []
+    ids: Map<str, u64>
+    active: Set<str>
+    prefix: str = "__pulse_"
+}
+
+priv struct LinkError { detail: str }
+
+priv fn builtin_module(name: str) -> bool {
+    if compat_name(name) != "" { return true }
+    match name {
+        "pulse" | "bun" | "pulse:test" | "bun:test" | "node:test" |
+        "node:assert" | "node:assert/strict" => true
+        _ => false
+    }
+}
+
+priv fn module_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(resolved) = try std.sys.Fs.resolve(path) else { return .None }
+    let .Ok(info) = try std.sys.Fs.stat(resolved) else { return .None }
+    if info.kind == .File { return .Some(move resolved) }
+    .None
+}
+
+priv fn try_extensions(path: str) -> Option<str> needs { std.sys.Fs } {
+    if module_file(path) is .Some(exact) { return .Some(move exact) }
+    if path.ends_with(".js") {
+        if module_file(std.path.with_extension(path, "ts") ?? path.clone()) is .Some(ts) {
+            return .Some(move ts)
+        }
+    }
+    for ext in ["js", "ts", "mjs", "mts", "cjs", "cts", "jsx", "tsx", "json"] {
+        if module_file("$path.$ext") is .Some(found) { return .Some(move found) }
+    }
+    .None
+}
+
+priv fn package_start(text: str, require: bool) -> str {
+    let manifest = std.json.Cursor.new(text)
+    if (try manifest.field("exports")) is .Ok(exports) {
+        let root = exports.field(".") ?? exports
+        if (try root.as_str()) is .Ok(entry) { return entry }
+        for key in [if require { "require" } else { "import" }, "default"] {
+            if (try root.field(key)) is .Ok(value) {
+                if (try value.as_str()) is .Ok(entry) { return entry }
+            }
+        }
+    }
+    for key in [if require { "main" } else { "module" }, "main"] {
+        if (try manifest.field(key)) is .Ok(value) {
+            if (try value.as_str()) is .Ok(entry) { return entry }
+        }
+    }
+    "index"
+}
+
+priv fn resolve_candidate(path: str, require: bool) -> Option<str> needs { std.sys.Fs } {
+    if try_extensions(path) is .Some(file) { return .Some(move file) }
+    let .Ok(dir) = try std.sys.Fs.resolve(path) else { return .None }
+    let .Ok(info) = try std.sys.Fs.stat(dir) else { return .None }
+    if info.kind != .Dir { return .None }
+    let manifest = std.path.join(dir, "package.json")
+    let content: Option<str> = try std.sys.Fs.read_text(manifest)
+    if content is .Some(text) {
+        let entry = std.path.join(dir, package_start(text, require))
+        if try_extensions(entry) is .Some(file) { return .Some(move file) }
+        if try_extensions(std.path.join(entry, "index")) is .Some(file) { return .Some(move file) }
+    }
+    try_extensions(std.path.join(dir, "index"))
+}
+
+priv fn resolve_module(from: str, spec: str, require: bool) -> Option<str> needs { std.sys.Fs } {
+    let dir = std.path.parent(from) ?? "."
+    if spec.is_empty() { return .None }
+    if spec.starts_with(".") || spec.starts_with("/") {
+        return resolve_candidate(std.path.join(dir, spec), require)
+    }
+    loop (base = move dir) {
+        let candidate = std.path.join(base, "node_modules/$spec")
+        if resolve_candidate(candidate, require) is .Some(found) { break .Some(move found) }
+        let .Some(parent) = std.path.parent_view(base) else { break .None }
+        if base == parent || base.is_empty() { break .None }
+        continue(parent.to_owned())
+    }
+}
+
+priv fn add_export_names(mut names: Set<str>, node: Js) {
+    if node.kind == "seq" {
+        for item in node.children { let _ = names.insert(item.text.clone()) }
+    } else {
+        let _ = names.insert(node.text.clone())
+    }
+}
+
+priv fn cjs_call(node: Js) -> bool {
+    node.kind == "call" && node.children[0].kind == "id" && node.children[0].text == "require"
+}
+
+priv fn cjs_object(node: Js) -> bool {
+    if node.kind != "get" || node.children[0].kind != "id" { return false }
+    node.children[0].text == "exports" ||
+        (node.children[0].text == "module" && node.children[1].text == "exports")
+}
+
+priv fn has_cjs(node: Js) -> bool {
+    if cjs_call(node) || cjs_object(node) { return true }
+    for child in node.children {
+        if has_cjs(child) { return true }
+    }
+    false
+}
+
+// Collect calls in nested functions too. A require is linked here but executed
+// only at its call site. All nonliteral specifiers are diagnosed before emission.
+priv fn cjs_scan(node: Js, path: str, mut calls: Map<str, u64>, mut common: bool) fails { LinkError } {
+    if cjs_object(node) { common = true }
+    if cjs_call(node) {
+        if node.children.len() != 2 || node.children[1].kind != "str" {
+            fail LinkError { detail: "$path:${node.line}: require() needs a single string literal" }
+        }
+        calls.insert(node.children[1].text.clone(), node.line)
+        return
+    }
+    for child in node.children { cjs_scan(child, path, mut calls, mut common)? }
+}
+
+priv fn module_id(mut graph: ModuleGraph, path: str, spec: str, line: u64, require: bool) -> u64
+    needs { std.sys.Fs } fails { LinkError } {
+    let .Some(file) = resolve_module(path, spec, require) else {
+        fail LinkError { detail: "$path:$line: Cannot resolve '$spec'" }
+    }
+    if graph.ids.lookup(file) is .Some(existing) { return existing }
+    let content: Option<str> = try std.sys.Fs.read_text(file)
+    let .Some(text) = content else {
+        fail LinkError { detail: "Cannot read UTF-8 module $file" }
+    }
+    link_file(mut graph, file, text, require)?
+}
+
+priv fn link_file(mut graph: ModuleGraph, path: str, source: str, required: bool) -> u64
+    needs { std.sys.Fs } fails { LinkError } {
+    if !graph.active.insert(path.clone()) {
+        fail LinkError { detail: "Circular import of $path" }
+    }
+    if graph.active.len() > 128 { fail LinkError { detail: "Import depth exceeds 128 at $path" } }
+    while source.contains(graph.prefix) { graph.prefix.push("_") }
+    let root = if path.ends_with(".json") {
+        if (try std.json.Value.parse(source)) is .Err(e) {
+            fail LinkError { detail: "Invalid JSON in $path at byte ${e.at}" }
+        }
+        parse_js("module.exports = JSON.parse(${std.json.encode(source)});").ok() ?? fail LinkError { detail: "Cannot load JSON from $path" }
+    } else {
+        match parse_js(source) {
+            .Ok(tree) => tree
+            .Err(msg) => fail LinkError { detail: "$path:$msg" }
+        }
+    }
+    let names = Set.new<str>()
+    let links = Map.new<str, u64>()
+    let common_imports = Set.new<str>()
+    let calls = Map.new<str, u64>()
+    let common = required || path.ends_with(".cjs") || path.ends_with(".cts")
+    cjs_scan(root, path, mut calls, mut common)?
+    for node in root.children {
+        match node.kind {
+            "export" => add_export_names(mut names, node.children[0])
+            "exports" => for binding in node.children { let _ = names.insert(binding.text.clone()) }
+            "default" => { let _ = names.insert("default") }
+            "import" if !builtin_module(node.text) => {
+                let id = module_id(mut graph, path, node.text, node.line, false)?
+                if graph.order[id].common {
+                    let _ = common_imports.insert(node.text.clone())
+                } else {
+                    for binding in node.children {
+                        if binding.text != "*" && !graph.order[id].names.contains(binding.text) {
+                            fail LinkError { detail: "$path:${node.line}: ${graph.order[id].path} does not export '${binding.text}'" }
+                        }
+                    }
+                }
+                links.insert(node.text.clone(), id)
+            }
+            _ => {}
+        }
+    }
+    let cjs_refs = Map.new<str, str>()
+    for (spec, line) in calls.entries() {
+        if builtin_module(spec) { cjs_refs.insert(spec.clone(), ""); continue }
+        let id = module_id(mut graph, path, spec, line, true)?
+        let access = if graph.order[id].common { "$id()" } else { "$id" }
+        cjs_refs.insert(spec.clone(), move access)
+    }
+    if !names.is_empty() { common = false }
+    let id = graph.order.len()
+    graph.ids.insert(path.clone(), id)
+    let _ = graph.active.remove(path)
+    graph.order.push(LinkedModule { path: path.clone(), paths: source.contains("__filename") || source.contains("__dirname"), root: move root, links: move links, names: move names, common, common_imports, cjs_refs })
+    id
+}
+
+pub fn load_program(entry: str, source: str, minify: bool) -> Result<Program, str> needs { std.sys.Fs } {
+    let graph = ModuleGraph { ids: Map.new(), active: Set.new() }
+    let path = std.sys.Fs.resolve(entry) ?? entry.clone()
+    if (try link_file(mut graph, path, source, false)) is .Err(e) { return .Err(e.detail) }
+    let files: Vec<str> = []
+    for module in graph.order { files.push(module.path.clone()) }
+    let code = emit_bundle(graph.order, graph.prefix, minify)
+    .Ok(Program { code: move code, files: move files })
+}

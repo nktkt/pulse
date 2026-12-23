@@ -1,0 +1,61 @@
+namespace pulse
+
+pub fn Machine.web_api(mut vm: Machine, name: str, receiver: Val, args: Vec<Val>) -> Val needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let a = argument(args,0)
+    let b = argument(args,1)
+    let obj = Cell {}
+    match name {
+        "Pulse.serve" => {
+            let host = vm.get_prop(a,"hostname")
+            if !(host is .Undef) && vm.display(host) != "127.0.0.1" && vm.display(host) != "localhost" {
+                fail Fault { msg:"Only localhost is supported" }
+            }
+            let fetch = vm.get_prop(a,"fetch")
+            if !(fetch is .Func(_)) { fail Fault { msg:"serve requires a fetch callback" } }
+            let port = vm.get_prop(a,"port")
+            let n = if port is .Undef { 3000.0 } else { port.number() }
+            if !n.is_finite() || n != n.trunc() || n < 0.0 || n > 65535.0 {
+                fail Fault { msg:"Invalid HTTP port" }
+            }
+            obj.fields.insert("port",.Num(n))
+            obj.fields.insert("hostname",.Str("127.0.0.1"))
+            obj.fields.insert("url",.Str("http://127.0.0.1:${js_num_text(n)}/"))
+            obj.fields.insert("stop",.Native("server.stop"))
+            obj.fields.insert("ready",.Bool(true))
+            vm.handler = move fetch
+            vm.server = vm.alloc(move obj)
+            return vm.server.clone()
+        }
+        "server.stop" => { vm.handler = .Undef; return .Undef }
+        "Response" | "Response.json" => {
+            let status = vm.get_prop(b,"status")
+            let json = name == "Response.json"
+            obj.fields.insert("status",if status is .Undef { .Num(200.0) } else { status })
+            let body = if json { vm.json(a) } else if a is .Null | .Undef { "" } else { vm.printable(a)? }
+            obj.fields.insert("body",.Str(move body))
+            obj.fields.insert("json",.Bool(json))
+            obj.fields.insert("html",.Bool(!json && a is .Obj(i) && vm.heap[i].tag == "jsx"))
+        }
+        "URL" => {
+            let url = std.url.parse(vm.display(a)) ?? fail Fault {msg:"Invalid URL"}
+            let params = Cell {}
+            params.fields.insert("get",.Native("query.get"))
+            params.fields.insert("query",.Str(url.query ?? ""))
+            obj.fields.insert("searchParams",vm.alloc(move params))
+            obj.fields.insert("pathname",.Str(url.path))
+            obj.fields.insert("href",.Str(url.text))
+        }
+        "query.get" => {
+            let query = vm.display(vm.get_prop(receiver,"query"))
+            let result: Option<str> = try std.url.query_param(query,vm.display(a))
+            return match result { .Some(s) => .Str(move s), .None => .Null }
+        }
+        "request.text" => return vm.get_prop(receiver,"body")
+        "request.json" => {
+            let data = std.json.Value.parse(vm.display(vm.get_prop(receiver,"body"))) ?? fail Fault {msg:"Invalid JSON request"}
+            return vm.from_json(data)
+        }
+        _ => fail Fault { msg: "Unsupported API '$name'" }
+    }
+    vm.alloc(move obj)
+}

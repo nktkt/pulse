@@ -1,0 +1,201 @@
+namespace pulse
+
+test "concurrent work yields before mutation, and urgent renders discard partial work" {
+    provide { Fixture } {
+        let src = """
+            import { createRoot } from 'react-dom/client'
+            import { startTransition, useEffect, useContext, createContext } from 'react'
+            import { flushSync } from 'react-dom'
+            const host = document.body
+            const root = createRoot(host)
+            const theme = createContext('outer')
+            const renders = []
+            const effects = []
+            function Row({index}) {
+              const label = useContext(theme)
+              renders.push(index)
+              useEffect(() => effects.push(index), [])
+              if (index === 0) {
+                queueMicrotask(() => {
+                  console.log(renders.length > 0 && renders.length < 32, host.textContent, theme.current)
+                  flushSync(() => root.render(<b>urgent</b>))
+                  setImmediate(() => console.log(host.innerHTML, effects.length))
+                })
+              }
+              return <li>{label}{index}</li>
+            }
+            const rows = []
+            for (let i=0; i<32; i++) rows.push(<Row key={i} index={i}/>)
+            root.render(<b>stable</b>)
+            startTransition(() => root.render(<theme.Provider value="inner"><ul>{rows}</ul></theme.Provider>))
+            console.log(host.textContent)
+            """
+        assert dispatch(["-e",src],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "stable\ntrue stable outer\n<b>urgent</b> 0\n"
+    }
+}
+
+test "concurrent state is rebased on urgent changes and commits effects once" {
+    provide { Fixture } {
+        let src = """
+            import { createRoot } from 'react-dom/client'
+            import { useState, useTransition, useEffect, act } from 'react'
+            const host = document.body
+            const root = createRoot(host)
+            const effects = []
+            let set, start
+            function App() {
+              const [n,change] = useState(0)
+              const [pending,begin] = useTransition()
+              set = change
+              start = begin
+              useEffect(() => { effects.push(n) },[n])
+              return <p>{pending ? "pending" : "ready"}:{n}</p>
+            }
+            root.render(<App/>)
+            const p = host.firstChild
+            start(() => { set(n => n + 1); set(n => n + 2) })
+            console.log(host.textContent)
+            set(n => n + 10)
+            console.log(host.textContent)
+            act(() => {})
+            console.log(host.textContent, host.firstChild === p, effects.join(','))
+            start(() => set(100))
+            set(7)
+            setImmediate(() => console.log(host.textContent))
+            """
+        assert dispatch(["-e",src],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "pending:0\npending:10\nready:13 true 0,10,13\nready:7\n"
+    }
+}
+
+test "concurrent deferred values coalesce, preserving urgent text" {
+    provide { Fixture } {
+        let src = """
+            import { useState, useDeferredValue, useLayoutEffect } from 'react'
+            import { createRoot } from 'react-dom/client'
+            const committed = []
+            let set
+            function Search() {
+              const [input, update] = useState('a')
+              const results = useDeferredValue(input)
+              set = update
+              useLayoutEffect(() => committed.push(results), [results])
+              return <div>{input}/{results}</div>
+            }
+            createRoot(document.body).render(<Search/>)
+            set("b")
+            set("c")
+            console.log(document.body.textContent)
+            setImmediate(() => console.log(document.body.textContent, committed.join(',')))
+            """
+        assert dispatch(["-e",src],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "c/a\nc/c a,c\n"
+    }
+}
+
+test "concurrent root replacement, cancellation on unmount and forced urgent work" {
+    provide { Fixture } {
+        let src = """
+            import { createRoot } from "react-dom/client"
+            import { startTransition } from "react"
+            import { flushSync } from "react-dom"
+            const root = createRoot(document.body)
+            root.render(<p>initial</p>)
+            startTransition(() => {
+              root.render(<p>old</p>)
+              flushSync(() => root.render(<p>urgent</p>))
+              root.render(<p>new</p>)
+            })
+            console.log(document.body.textContent)
+            setImmediate(() => {
+              console.log(document.body.textContent)
+              startTransition(() => root.render(<p>discard</p>))
+              root.unmount()
+              setImmediate(() => console.log(document.body.children.length))
+            })
+            """
+        assert dispatch(["-e",src],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "urgent\nnew\n0\n"
+    }
+}
+
+test "concurrent Suspense retries a pending Promise without mounting discarded effects" {
+    provide { Fixture } {
+        let code = """
+            import { Suspense, use, useEffect, act } from 'react'
+            import { createRoot } from 'react-dom/client'
+            import { renderToStaticMarkup } from 'react-dom/server'
+            const data = Promise.withResolvers()
+            const log = []
+            function Result() {
+              useEffect(() => log.push('mounted'), [])
+              return <em>{use(data.promise)}</em>
+            }
+            const view = <div><Suspense fallback={<i>wait</i>}><span>prefix</span><Result/></Suspense></div>
+            const root = createRoot(document.body)
+            console.log(renderToStaticMarkup(view))
+            root.render(view)
+            console.log(document.body.innerHTML, log.length)
+            await act(async () => { data.resolve('ok') })
+            console.log(document.body.innerHTML, log.length)
+            """
+        assert dispatch(["-e",code],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "<div><i>wait</i></div>\n<div><i>wait</i></div> 0\n<div><span>prefix</span><em>ok</em></div> 1\n"
+    }
+}
+
+test "concurrent transitions keep old content visible and ignore stale completions" {
+    provide { Fixture } {
+        let code = """
+            import { Suspense, use, useState, useTransition, act } from 'react'
+            import { createRoot } from 'react-dom/client'
+            const requests = [Promise.withResolvers(),Promise.withResolvers()]
+            let choose
+            function Detail({index}) { return <i>{use(requests[index].promise)}</i> }
+            function App() {
+              const [id,set] = useState(-1)
+              const [pending,start] = useTransition()
+              choose = n => start(() => set(n))
+              return <div>
+                {pending ? 'pending ' : 'ready '}
+                <Suspense fallback="wait">{id < 0 ? 'start' : <Detail index={id}/>}</Suspense>
+              </div>
+            }
+            createRoot(document.body).render(<App/>)
+            act(() => choose(0))
+            console.log(document.body.textContent)
+            act(() => choose(1))
+            await act(async () => { requests[1].resolve('second') })
+            console.log(document.body.textContent)
+            await act(async () => { requests[0].resolve('first') })
+            console.log(document.body.textContent)
+            """
+        assert dispatch(["-e",code],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "pending start\nready second\nready second\n"
+    }
+}
+
+test "concurrent actions stay pending until asynchronous callbacks settle" {
+    provide { Fixture } {
+        let code = """
+            import { useTransition, useState, act } from 'react'
+            import { createRoot } from 'react-dom/client'
+            const wait = Promise.withResolvers()
+            let run
+            function Form() {
+              const [pending,start] = useTransition()
+              const [n,set] = useState(0)
+              run = () => start(async () => { const value = await wait.promise; set(value) })
+              return <p>{pending ? 'pending' : 'ready'}:{n}</p>
+            }
+            createRoot(document.body).render(<Form/>)
+            run()
+            console.log(document.body.textContent)
+            await act(async () => { wait.resolve(9) })
+            console.log(document.body.textContent)
+            """
+        assert dispatch(["-e",code],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "pending:0\nready:9\n"
+    }
+}

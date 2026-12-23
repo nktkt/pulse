@@ -1,0 +1,286 @@
+namespace pulse
+
+pub fn node_core_name(name: str) -> bool {
+    name == "Buffer" || name.starts_with("Buffer.") || name.starts_with("buffer.") ||
+        name == "events" || name.starts_with("events.") || name.starts_with("os.") ||
+        name.starts_with("util.") || name.starts_with("url.")
+}
+
+pub fn core_prop(vm: Machine, target: Val, key: str) -> Option<Val> {
+    if target is .Native(name) {
+        match name {
+            "buffer" if key == "Buffer" => return .Some(.Native("Buffer"))
+            "events" if key == "EventEmitter" => return .Some(.Native("events"))
+            "events" if key == "defaultMaxListeners" => return .Some(.Num(10.0))
+            "url" if key == "URL" || key == "URLSearchParams" => return .Some(.Native("url.$key"))
+            "os" if key == "EOL" => return .Some(.Str("\n"))
+            "os" if key == "devNull" => return .Some(.Str("/dev/null"))
+            _ => {}
+        }
+    }
+    if target is .Obj(i) {
+        match vm.heap[i].tag {
+            "buffer" => return buffer_prop(vm,i,key)
+            "emitter" => return event_prop(key)
+            "url_params" if key == "size" => return .Some(.Num((vm.heap[i].items.len()/2).to_f64()))
+            "url_params" if key is "get" | "set" | "getAll" | "has" | "append" | "delete" | "toString" => return .Some(.Native("url.params.$key"))
+            _ => {}
+        }
+    }
+    .None
+}
+
+pub fn Machine.node_core(mut vm: Machine, name: str, receiver: Val, args: Vec<Val>) -> Val
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if name.starts_with("util.promisify") { return vm.promise_wrapper(name,receiver,args)? }
+    if name == "Buffer" || name.starts_with("Buffer.") { return vm.buffer_op(name,receiver,args)? }
+    if name == "events" || name.starts_with("events.") { return vm.event_op(name,receiver,args)? }
+    if name.starts_with("url.") { return vm.url_api(name,receiver,args)? }
+    let a = argument(args,0)
+    match name {
+        "buffer.atob" => {
+            let bytes = buffer_encode(vm.display(a),"base64")?
+            .Str(buffer_decode(bytes,"latin1")?)
+        }
+        "buffer.btoa" => {
+            let bytes = buffer_encode(vm.display(a),"latin1")?
+            .Str(buffer_decode(bytes,"base64")?)
+        }
+        "util.format" => .Str(vm.util_format(args))
+        "util.inspect" => .Str(vm.display(a))
+        "util.isDeepStrictEqual" => .Bool((try vm.check_match("assert.deepStrictEqual",.Undef,args)).is_ok())
+        "util.types.isPromise" => .Bool(a is .Obj(i) && vm.heap[i].tag == "promise")
+        "util.types.isNativeError" => .Bool(a is .Obj(i) && vm.heap[i].tag == "error")
+        "util.types.isUint8Array" | "util.types.isTypedArray" | "util.types.isArrayBufferView" => .Bool(a is .Obj(i) && vm.heap[i].tag == "buffer")
+        "os.homedir" => .Str(vm.threads.home.clone())
+        "os.hostname" => .Str(vm.threads.hostname.clone())
+        "os.tmpdir" => .Str(vm.threads.tmpdir.clone())
+        "os.platform" => .Str(if std.os.macos() { "darwin" } else if std.os.linux() { "linux" } else { "win32" })
+        "os.type" => .Str(if std.os.macos() { "Darwin" } else if std.os.linux() { "Linux" } else { "Windows_NT" })
+        "os.arch" => .Str(vm.threads.arch.clone())
+        "os.endianness" => .Str("LE")
+        _ => fail Fault {msg:"Unsupported API '$name'"}
+    }
+}
+
+priv fn Machine.util_format(vm: Machine, args: Vec<Val>) -> str {
+    if args.len() < 2 { return vm.join_values(args," ") }
+    let .Str(pattern) = args[0] else { return vm.join_values(args," ") }
+    let out = ""
+    let next: u64 = 1
+    let pos: u64 = 0
+    let start: u64 = 0
+    while pos + 1 < pattern.len() && next < args.len() {
+        if pattern.byte(pos) != '%' { pos += 1; continue }
+        let key = pattern.byte(pos+1)
+        let v = args[next]
+        let value = match key {
+            '%' => "%"
+            's' | 'o' | 'O' => vm.display(v)
+            'd' | 'f' => js_num_text(v.number())
+            'i' => js_num_text(v.number().trunc())
+            'j' => vm.json(v)
+            'c' => ""
+            _ => { pos += 1; continue }
+        }
+        out.push(pattern[start..pos])
+        out.push(value)
+        pos += 2
+        start = pos
+        if key != '%' { next += 1 }
+    }
+    out.push(pattern[start..])
+    for i in next..args.len() { out.push(" ${vm.display(args[i])}") }
+    out
+}
+
+priv fn Machine.search_params(mut vm: Machine, source: Val) -> Val {
+    let cell = Cell {tag:"url_params"}
+    if source is .Obj(i) {
+        if vm.heap[i].tag == "url_params" { cell.items = vm.heap[i].items.clone() }
+        else {
+            for key in vm.heap[i].fields.keys_view() {
+                cell.items.push(.Str(key.clone()))
+                cell.items.push(.Str(vm.display(vm.get_prop(source,key))))
+            }
+        }
+    } else if source is .Str(s) {
+        let text = if s.starts_with("?") { s[1..].clone() } else { s.clone() }
+        for part in text.split("&") {
+            if part.is_empty() { continue }
+            let pair = part.split_once("=") ?? std.text.Pair {before:part.clone(),after:""}
+            let key = ""
+            let value = ""
+            std.enc.push_percent_decode_form_lossy(mut key,pair.before)
+            std.enc.push_percent_decode_form_lossy(mut value,pair.after)
+            cell.items.push(.Str(move key))
+            cell.items.push(.Str(move value))
+        }
+    }
+    vm.alloc(move cell)
+}
+
+priv fn Machine.query_string(vm: Machine, items: Vec<Val>) -> str {
+    let s = ""
+    for i in 0..(items.len()/2) {
+        if i > 0 { s.push("&") }
+        std.enc.push_percent(mut s,vm.display(items[2*i]),.Form)
+        s.push("=")
+        std.enc.push_percent(mut s,vm.display(items[2*i+1]),.Form)
+    }
+    s
+}
+
+priv fn Machine.params_method(mut vm: Machine, name: str, receiver: Val, key: str, value: str) -> Val fails { Fault } {
+    let .Obj(id) = receiver else { fail Fault {msg:"Expected URLSearchParams"} }
+    let items = vm.heap[id].items.clone()
+    if name == "url.params.toString" { return .Str(vm.query_string(items)) }
+    let next: Vec<Val> = []
+    let values: Vec<Val> = []
+    for i in 0..(items.len()/2) {
+        if items[2*i] == .Str(key.clone()) {
+            values.push(items[2*i+1].clone())
+            if name == "url.params.delete" { continue }
+            if name == "url.params.set" {
+                if values.len() == 1 { next.push(.Str(key.clone())); next.push(.Str(value.clone())) }
+                continue
+            }
+        }
+        next.push(items[2*i].clone())
+        next.push(items[2*i+1].clone())
+    }
+    match name {
+        "url.params.get" => return values.get_cloned(0) ?? .Null
+        "url.params.getAll" => return vm.array(move values)
+        "url.params.has" => return .Bool(!values.is_empty())
+        _ => {}
+    }
+    if name == "url.params.append" || (name == "url.params.set" && values.is_empty()) {
+        next.push(.Str(key.clone()))
+        next.push(.Str(value.clone()))
+    }
+    if vm.heap[id].fields.lookup("_url") is .Some(.Obj(owner)) {
+        let query = vm.query_string(next)
+        let search = if query.is_empty() { "" } else { "?$query" }
+        let href = vm.display(vm.get_prop(.Obj(owner),"href"))
+        let hash = vm.display(vm.get_prop(.Obj(owner),"hash"))
+        let base = href.split("#")[0].split("?")[0].clone()
+        vm.heap[owner].fields.insert("search",.Str(search.clone()))
+        vm.heap[owner].fields.insert("href",.Str("$base$search$hash"))
+    }
+    vm.heap[id].items = move next
+    .Undef
+}
+
+priv fn Machine.make_url(mut vm: Machine, url: std.url.Url) -> Val {
+    let obj = Cell {tag:"url"}
+    let port = if url.port is .Some(n) { "$n" } else { "" }
+    let host = if port.is_empty() { url.host.clone() } else { "${url.host}:$port" }
+    let origin = if url.scheme == "file" { "null" } else { "${url.scheme}://$host" }
+    let query = url.query ?? ""
+    let hash = url.fragment ?? ""
+    let params = vm.search_params(.Str(query.clone()))
+    obj.fields.insert("href",.Str(url.text.clone()))
+    obj.fields.insert("protocol",.Str("${url.scheme}:"))
+    obj.fields.insert("host",.Str(move host))
+    obj.fields.insert("hostname",.Str(url.host.clone()))
+    obj.fields.insert("origin",.Str(move origin))
+    obj.fields.insert("port",.Str(move port))
+    obj.fields.insert("pathname",.Str(url.path.clone()))
+    obj.fields.insert("search",.Str(if query.is_empty() { "" } else { "?$query" }))
+    obj.fields.insert("hash",.Str(if hash.is_empty() { "" } else { "#$hash" }))
+    obj.fields.insert("searchParams",params.clone())
+    obj.fields.insert("toString",.Native("url.toString"))
+    obj.fields.insert("toJSON",.Native("url.toString"))
+    let result = vm.alloc(move obj)
+    if params is .Obj(i) { vm.heap[i].fields.insert("_url",result.clone()) }
+    result
+}
+
+priv fn Machine.url_text(vm: Machine, input: Val) -> str {
+    if input is .Obj(i) && vm.heap[i].tag == "url" { return vm.display(vm.get_prop(input,"href")) }
+    vm.display(input)
+}
+
+priv fn Machine.url_api(mut vm: Machine, name: str, receiver: Val, args: Vec<Val>) -> Val
+    needs {std.sys.Fs} fails {Fault} {
+    let a = argument(args,0)
+    let b = argument(args,1)
+    if name == "url.URLSearchParams" { return vm.search_params(a) }
+    let text = vm.url_text(a)
+    let second = vm.url_text(b)
+    if name.starts_with("url.params.") { return vm.params_method(name,receiver,text,second)? }
+    match name {
+        "url.toString" => vm.get_prop(receiver,"href")
+        "url.format" => .Str(text.clone())
+        "url.domainToASCII" => .Str(std.url.domain_to_ascii(text) ?? "")
+        "url.domainToUnicode" => .Str(std.url.domain_to_unicode(text) ?? "")
+        "url.resolve" => {
+            let parsed = std.url.resolve(text,second) ?? fail Fault {msg:"Invalid URL"}
+            .Str(parsed.text)
+        }
+        "url.URL" | "url.parse" | "url.URL.canParse" => {
+            let parsed = if b is .Undef || name == "url.parse" { try std.url.parse(text) }
+                else { try std.url.resolve(second,text) }
+            if name == "url.URL.canParse" { return .Bool(parsed.is_ok()) }
+            let .Ok(url) = parsed else { fail Fault {msg:"Invalid URL"} }
+            vm.make_url(url)
+        }
+        "url.pathToFileURL" => {
+            let cwd = std.sys.Fs.resolve(".") ?? "/"
+            let path = std.path.normalize(std.path.join(cwd,text))
+            let href = "file://"
+            std.enc.push_percent(mut href,path,.Path)
+            let url = std.url.parse(href) ?? fail Fault {msg:"Invalid file URL"}
+            vm.make_url(url)
+        }
+        "url.fileURLToPath" => {
+            let parsed = std.url.parse(text) ?? fail Fault {msg:"Invalid file URL"}
+            if parsed.scheme != "file" || !parsed.host.is_empty() || std.text.ascii_lower_str(parsed.path).contains("%2f") {
+                fail Fault {msg:"Expected a local file URL"}
+            }
+            let path = ""
+            std.enc.push_percent_decode(mut path,parsed.path) catch {
+                std.Malformed {..} => fail Fault {msg:"Invalid file path encoding"}
+            }
+            .Str(move path)
+        }
+        _ => fail Fault {msg:"Unsupported URL API $name"}
+    }
+}
+
+// The wrapper and each invocation have distinct handles. A callback may
+// outlive the JS function that scheduled it; the promise keeps its own result.
+priv fn Machine.promise_wrapper(mut vm:Machine,name:str,receiver:Val,args:Vec<Val>) -> Val
+    needs {std.sys.Fs,std.sys.Stdio,std.tasks.Tasks,std.sys.Clock} fails { Fault } {
+    let first = argument(args,0)
+    if name == "util.promisify" {
+        if first.js_type() != "function" { fail Fault {msg:"promisify expects a function"} }
+        let id = vm.heap.len()
+        let _ = vm.alloc(Cell {tag:"promisified",items:[move first]})
+        return .Native("util.promisify.call#$id")
+    }
+    let parts = name.rsplit_once("#") ?? fail Fault {msg:"Invalid callback"}
+    let id = std.num.parse_u64(parts.after) ?? fail Fault {msg:"Invalid callback"}
+    if id >= vm.heap.len() { fail Fault {msg:"Bad callback handle"} }
+    if parts.before == "util.promisify.done" && vm.heap[id].tag == "callback" {
+        let pair = vm.heap[id].items[0].clone()
+        let target = vm.get_prop(pair,if first.truth() { "reject" } else { "resolve" })
+        let result = if first.truth() { first } else { argument(args,1) }
+        return vm.call(target,.Undef,[move result])?
+    }
+    if vm.heap[id].tag != "promisified" { fail Fault {msg:"Invalid promisified function"} }
+    let callback = vm.heap[id].items[0].clone()
+    let pair = vm.promise_api("Promise.withResolvers",.Undef,[])?
+    let i = vm.heap.len()
+    let _ = vm.alloc(Cell {tag:"callback",items:[pair.clone()]})
+    let params = args.clone()
+    params.push(.Native("util.promisify.done#$i"))
+    if (try vm.call(callback,receiver,params)) is .Err(e) {
+        if e.kind == "exit" { fail e }
+        let reject = vm.get_prop(pair,"reject")
+        let reason = vm.fault_value(e)
+        let _ = vm.call(reject,.Undef,[move reason])?
+    }
+    vm.get_prop(pair,"promise")
+}

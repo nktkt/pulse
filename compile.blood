@@ -1,0 +1,81 @@
+namespace pulse
+
+// Base64 keeps quotes, interpolation, and every byte of the bundle out of
+// Blood's syntax. The executable includes the same Blood interpreter as pulse run.
+priv fn native_main(code: str) -> str {
+    let payload = std.enc.base64_str(code, .Standard)
+    """
+    namespace pulse
+
+    pub fn main() -> u8 fails { std.Malformed } {
+        provide { std.tasks.PoolTasks, std.sys.Host } {
+            let bytes = std.enc.base64_decode_vec("$payload", .Standard)?
+            let source = std.text.from_utf8(bytes)?
+            let path = std.sys.Process.self_path() ?? "pulse"
+            let .Ok(tree) = parse_js(source) else { return 1 }
+            evaluate(tree, path, std.os.args(), "").code
+        }
+    }
+    """
+}
+
+priv fn build_executable(root: str, code: str, outfile: str) -> u8
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    if std.sys.Fs.exists(outfile)? {
+        std.sys.Stdio.eprintln("pulse: refusing to overwrite $outfile")
+        return 1
+    }
+    let .Some(blood) = std.sys.which("blood", .BinaryOnly) else {
+        std.sys.Stdio.eprintln("pulse: --compile needs the Blood compiler on PATH")
+        return 1
+    }
+
+    let tmp = std.r#test.TempDir.with_prefix("pulse-build")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    std.sys.write_text(tmp.join("package.blood")?, r#"Package { name: "pulse", entry: "pulse.main" }"#)?
+    for leaf in [
+        "ast.blood", "lexer.blood", "parser.blood", "values.blood",
+        "eval.blood", "builtins.blood", "collections.blood", "assertions.blood",
+        "node_stream.blood", "node_workers.blood", "emitter.blood", "modules.blood",
+        "node_query.blood", "node_http.blood", "node_fs.blood", "node_path.blood", "node_core.blood", "node_events.blood", "node_buffer.blood",
+        "compat.blood", "react.blood", "react_hooks.blood", "react_tree.blood", "react_concurrent.blood", "dom.blood",
+        "browser_font.blood", "browser_css.blood", "browser_layout.blood", "browser_dom.blood",
+        "jsx.blood", "jsx_render.blood", "promises.blood", "web.blood", "transport.blood", "runtime.blood"
+    ] {
+        let _ = std.sys.Fs.copy_file(std.path.join(root, leaf), tmp.join(leaf)?)?
+    }
+    std.sys.write_text(tmp.join("main.blood")?, native_main(code))?
+    let binary = tmp.join("app")?
+    let cmd = std.sys.command(blood)
+    cmd.cwd = tmp.path()
+    cmd.args = ["--db", tmp.join("store")?, "build", "-o", binary.clone()]
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status != (.Code { code: 0 }) {
+        std.sys.Stdio.eprintln("pulse: native build failed\n${result.stdout}${result.stderr}")
+        return 1
+    }
+
+    let parent = std.path.parent(outfile) ?? ""
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+    let _ = std.sys.Fs.copy_file_with(binary, outfile, .{ overwrite: .FailIfExists })?
+    std.sys.Stdio.write_out("Built $outfile\n")?
+    0
+}
+
+pub fn compile_native(root: str, code: str, outfile: str) -> u8
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    build_executable(root, code, outfile) catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("pulse: cannot compile $outfile ($path): ${kind.message()}")
+            1
+        }
+    }
+}
+
+test "native build encodes script contents as data" {
+    let script = "console.log('日本語')"
+    let source = native_main(script)
+    assert !source.contains(script)
+    assert source.contains(std.enc.base64_str(script, .Standard))
+}

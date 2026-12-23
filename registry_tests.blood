@@ -1,0 +1,114 @@
+namespace pulse
+
+test "npm ranges support versions, dist-tags, unions, partial and bounded ranges" {
+    let meta = std.json.Value.parse(r#"{"dist-tags":{"latest":"2.1.3","next":"3.0.0-rc.1"}}"#)?
+    let versions = std.json.Value.parse(r#"{"1.0.0":{},"1.2.3":{},"1.3.4":{},"2.1.3":{},"3.0.0-rc.1":{}}"#)?
+    for s in ["latest","*","1.0.0 || ^2.0.0","2.x","2.1"] {
+        assert pick_version(meta,versions,s)? == "2.1.3"
+    }
+    for s in ["1","^1.0.0","<=1.3.4",">= 1.2.0 < 2.0.0","1.2.3 - 1.3.4"] {
+        assert pick_version(meta,versions,s)? == "1.3.4"
+    }
+    assert pick_version(meta,versions,"~1.2.0")? == "1.2.3"
+    assert pick_version(meta,versions,"1.0.0")? == "1.0.0"
+    assert pick_version(meta,versions,"next")? == "3.0.0-rc.1"
+    assert (try pick_version(meta,versions,"^8.0.0")) is .Err
+}
+
+test "registry specs isolate the package name and restrict tarballs to the public origin" {
+    let (name, range) = registry_spec("@team/api@^3.1.2")?
+    assert name == "@team/api" && range == "^3.1.2"
+    assert registry_spec("foo")?.1 == "latest"
+    for spec in ["pkg@","@scope","../dir","a/b","pkg@git:foo","foo@https://example.org/pkg"] {
+        assert (try registry_spec(spec)) is .Err
+    }
+    assert valid_origin("https://registry.npmjs.org/@team/api/-/api-1.0.0.tgz")
+    for bad in ["http://registry.npmjs.org/pkg","https://registry.npmjs.org.example.org/pkg","https://registry.npmjs.org/../../pkg"] {
+        assert !valid_origin(bad)
+    }
+}
+
+priv fn fixture_tgz(name: str) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    test_tar_add(mut bytes, "package/package.json", '0', """
+        {"name":"$name","version":"1.0.0","scripts":{"postinstall":"pulse post.js"}}
+        """)
+    let js = if name == "demo" { "module.exports = require('twice')" } else { "module.exports = n => n * 2" }
+    test_tar_add(mut bytes,"package/index.js",'0',js)
+    test_tar_add(mut bytes,"package/post.js",'0',"Pulse.write('hook','bad')")
+    let n = bytes.len() + 1024
+    bytes.resize(n,0)
+    std.compress.gzip.compress(bytes)
+}
+
+priv layer TestRegistry: Registry {
+    fn get(url: str, metadata: bool) -> Vec<u8> fails { PackageError } {
+        let name = if url.starts_with("${NPM_ORIGIN}demo") { "demo" } else { "twice" }
+        let tarball = "$NPM_ORIGIN$name/-/$name-1.0.0.tgz"
+        let data = fixture_tgz(name)
+        if !metadata {
+            if url != tarball { fail pkg_error("Unexpected archive URL $url") }
+            return data
+        }
+        if url != "$NPM_ORIGIN$name" { fail pkg_error("Unexpected metadata URL $url") }
+        let digest = std.enc.base64_str(std.crypto.sha512(data),.Standard)
+        let deps = if name == "demo" { r#"{"twice":"^1.0.0"}"# } else { "{}" }
+        std.bytes.of_str("""
+            {"name":"$name","dist-tags":{"latest":"1.0.0"},"versions":{
+              "1.0.0":{"name":"$name","version":"1.0.0","dependencies":$deps,
+                "dist":{"tarball":"$tarball","integrity":"sha512-$digest"}}}}
+            """)
+    }
+}
+
+test "install a registry graph and run a transitive CJS function with Promise and JSX offline" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Net.Live, std.sys.SystemProcess } {
+        provide { TestRegistry } {
+            assert package_command("add", ["demo"]) == 0
+        }
+        assert !std.sys.Fs.exists("hook")?
+        let lock = std.sys.Fs.read_text("pulse.lock")?
+        assert lock.contains("twice@1.0.0")
+        std.sys.Fs.remove_tree("node_modules")?
+        provide { Registry.Offline } {
+            assert package_command("ci",["--offline"]) == 0
+            assert std.sys.Fs.read_text("pulse.lock")? == lock
+            std.sys.write_text("view.tsx","""
+                import twice from 'demo'
+                const x = await Promise.resolve(twice(21))
+                console.log(<p>{x}</p>)
+                """)?
+            assert dispatch(["view.tsx"],0) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.ends_with("<p>42</p>\n")
+            std.sys.write_text("package.json", r#"{"dependencies":{"demo":"2.0.0"}}"#)?
+            assert package_command("ci",[]) == 1
+            assert std.sys.Fs.read_text("pulse.lock")? == lock
+        }
+    }
+}
+
+test "corrupt archives prevent offline publication and leave the previous lock intact" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, TestRegistry } {
+        assert package_command("add",["twice"]) == 0
+        let lock = std.sys.Fs.read_text("pulse.lock")?
+        std.sys.Fs.remove_tree("node_modules")?
+        let digest = std.enc.base64_str(std.crypto.sha512(fixture_tgz("twice")),.Standard)
+        let key = package_hash("sha512-$digest")
+        std.sys.write_text(".pulse-cache/$key.tgz","broken")?
+        assert package_command("ci",["--offline"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Integrity check failed")
+        assert !std.sys.Fs.exists("node_modules/twice")?
+        assert std.sys.Fs.read_text("pulse.lock")? == lock
+    }
+}
+
+test "frozen installs detect edits to unpacked sources without overwriting the changes" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, TestRegistry } {
+        assert package_command("i",["twice"]) == 0
+        assert package_command("ci",["--offline"]) == 0
+        let file = std.sys.Fs.resolve("node_modules/twice/index.js")?
+        std.sys.write_text(file,"modified")?
+        assert package_command("ci",["--offline"]) == 1
+        assert std.sys.Fs.read_text(file)? == "modified"
+    }
+}

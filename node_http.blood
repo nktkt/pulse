@@ -1,0 +1,196 @@
+namespace pulse
+
+// A loopback-only Node HTTP server adapter over Pulse's native transport.
+// The transport owns framing and always computes the UTF-8 byte count itself.
+pub fn valid_header(key:str,value:str) -> bool {
+    if key.is_empty() { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return false }
+    }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if (b < 32 && b != 9) || b == 127 { return false }
+    }
+    true
+}
+
+priv fn Machine.http_header(mut vm:Machine,res:Val,key:str,value:Val) fails { Fault } {
+    let text = vm.display(value)
+    if !valid_header(key,text) { fail Fault {msg:"Invalid HTTP header"} }
+    if vm.get_prop(res,"headersSent").truth() { fail Fault {msg:"Headers have already been sent"} }
+    let headers = vm.get_prop(res,"_headers")
+    vm.set_prop(headers,std.text.ascii_lower_str(key),.Str(move text))?
+}
+
+pub fn Machine.http_api(mut vm:Machine,name:str,receiver:Val,args:Vec<Val>) -> Val
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let a = argument(args,0)
+    let b = argument(args,1)
+    let last = if args.is_empty() { Val.Undef } else { args[args.len()-1].clone() }
+    match name {
+        "http.createServer" => {
+            let server = Cell {tag:"emitter"}
+            server.fields.insert("listening",.Bool(false))
+            for op in ["listen","close","address"] { server.fields.insert(op.clone(),.Native("http.$op")) }
+            let handle = vm.alloc(move server)
+            if last.js_type() == "function" {
+                let _ = vm.event_op("events.prototype.on",handle,[.Str("request"),move last])?
+            }
+            handle
+        }
+        "http.listen" => {
+            let config = a is .Obj(_)
+            let host = if config { vm.get_prop(a,"host") } else { b }
+            if host is .Str(s) && !(s is "localhost" | "127.0.0.1") { fail Fault {msg:"Only loopback HTTP is supported"} }
+            let port = if config { vm.get_prop(a,"port").number() } else { a.number() }
+            if !port.is_finite() || port < 0.0 || port > 65535.0 || port != port.trunc() {
+                fail Fault {msg:"Invalid listen port"}
+            }
+            if !(vm.handler is .Undef) { fail Fault {msg:"Only one HTTP listener per program is supported"} }
+            vm.set_prop(receiver,"port",.Num(port))?
+            if last.js_type() == "function" {
+                let _ = vm.event_op("events.prototype.once",receiver,[.Str("listening"),move last])?
+            }
+            vm.handler = .Native("http.dispatch")
+            vm.server = receiver.clone()
+            receiver.clone()
+        }
+        "http.address" => {
+            if !vm.get_prop(receiver,"listening").truth() { return .Null }
+            let addr = Cell {}
+            addr.fields.insert("port",vm.get_prop(receiver,"port"))
+            addr.fields.insert("address",.Str("127.0.0.1"))
+            addr.fields.insert("family",.Str("IPv4"))
+            vm.alloc(move addr)
+        }
+        "http.close" => {
+            vm.set_prop(receiver,"listening",.Bool(false))?
+            vm.handler = .Undef
+            let _ = vm.event_op("events.prototype.emit",receiver,[.Str("close")])?
+            if a.js_type() == "function" { let _ = vm.call(a,receiver,[])? }
+            receiver.clone()
+        }
+        "http.setEncoding" => {
+            if !(a == .Str("utf8") || a == .Str("utf-8")) { fail Fault {msg:"Expected UTF-8 request encoding"} }
+            vm.set_prop(receiver,"_text",.Bool(true))?
+            receiver.clone()
+        }
+        "http.setHeader" => {
+            let key = vm.display(a)
+            vm.http_header(receiver,key,b)?
+            receiver.clone()
+        }
+        "http.getHeader" | "http.hasHeader" | "http.removeHeader" | "http.getHeaders" => {
+            let headers = vm.get_prop(receiver,"_headers")
+            if name == "http.getHeaders" { return headers }
+            let key = std.text.ascii_lower_str(vm.display(a))
+            let field = vm.get_prop(headers,key)
+            if name == "http.hasHeader" { return .Bool(!(field is .Undef)) }
+            if name == "http.getHeader" { return field }
+            if headers is .Obj(i) { let _ = vm.heap[i].fields.shift_remove(key) }
+            .Undef
+        }
+        "http.writeHead" => {
+            let fields = if b is .Str(_) { argument(args,2) } else { b }
+            if fields is .Obj(i) {
+                let headers = vm.heap[i].fields.clone()
+                for (key,val) in headers.entries() { vm.http_header(receiver,key,val)? }
+            }
+            vm.set_prop(receiver,"statusCode",move a)?
+            vm.set_prop(receiver,"headersSent",.Bool(true))?
+            receiver.clone()
+        }
+        "http.write" | "http.end" => {
+            if vm.get_prop(receiver,"writableEnded").truth() { fail Fault {msg:"write after end"} }
+            vm.set_prop(receiver,"headersSent",.Bool(true))?
+            if !(a is .Null | .Undef) && a.js_type() != "function" {
+                let body = vm.display(vm.get_prop(receiver,"_body"))
+                body.push(vm.printable(a)?)
+                vm.set_prop(receiver,"_body",.Str(move body))?
+            }
+            if name == "http.end" {
+                vm.set_prop(receiver,"writableEnded",.Bool(true))?
+                let _ = vm.event_op("events.prototype.emit",receiver,[.Str("finish")])?
+            }
+            if last.js_type() == "function" { let _ = vm.call(last,receiver,[])? }
+            if name == "http.end" { receiver.clone() } else { .Bool(true) }
+        }
+        _ => fail Fault {msg:"Unsupported HTTP method '$name'"}
+    }
+}
+
+pub fn Machine.node_reply(mut vm:Machine,req:WebRequest) -> WebReply
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let input = Cell {tag:"emitter"}
+    input.fields.insert("url",.Str(req.path.clone()))
+    input.fields.insert("method",.Str(req.method.clone()))
+    input.fields.insert("setEncoding",.Native("http.setEncoding"))
+    let incoming = Cell {}
+    for (name,val) in req.headers.entries() { incoming.fields.insert(name.clone(),.Str(val.clone())) }
+    input.fields.insert("headers",vm.alloc(move incoming))
+    let request = vm.alloc(move input)
+    let output = Cell {tag:"emitter"}
+    output.fields.insert("statusCode",.Num(200.0))
+    output.fields.insert("writableEnded",.Bool(false))
+    output.fields.insert("headersSent",.Bool(false))
+    output.fields.insert("_body",.Str(""))
+    output.fields.insert("_headers",vm.alloc(Cell {}))
+    for op in ["writeHead","setHeader","getHeader","getHeaders","hasHeader","removeHeader","write","end"] {
+        output.fields.insert(op.clone(),.Native("http.$op"))
+    }
+    let res = vm.alloc(move output)
+    let server = vm.server.clone()
+    let _ = vm.event_op("events.prototype.emit",server,[.Str("request"),request.clone(),res.clone()])?
+    if !req.body.is_empty() {
+        let payload = if vm.get_prop(request,"_text").truth() { Val.Str(req.body.clone()) }
+            else { vm.make_buffer(std.bytes.of_str(req.body)) }
+        let _ = vm.event_op("events.prototype.emit",request,[.Str("data"),move payload])?
+    }
+    let _ = vm.event_op("events.prototype.emit",request,[.Str("end")])?
+    vm.drain_jobs()?
+    if !vm.get_prop(res,"writableEnded").truth() { fail Fault {msg:"HTTP handler did not end its response"} }
+    let status = vm.get_prop(res,"statusCode").number()
+    if !status.is_finite() || status < 200.0 || status > 599.0 || status != status.trunc() {
+        fail Fault {msg:"Invalid HTTP status"}
+    }
+    let reply = WebReply { status:status.to_u64(), body:vm.display(vm.get_prop(res,"_body")) }
+    if vm.get_prop(res,"_headers") is .Obj(i) {
+        for (key,val) in vm.heap[i].fields.entries() { reply.headers.insert(key.clone(),vm.display(val)) }
+    }
+    reply
+}
+
+priv fn Machine.node_loop(mut vm:Machine)
+    needs {std.sys.Net,std.tasks.Tasks,std.sys.Stdio,std.sys.Clock,std.sys.Fs} fails {std.sys.IoError,Fault} {
+    let server = vm.server.clone()
+    let port = vm.get_prop(server,"port").number().to_u16()
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port),.{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let actual = std.sys.Net.local_port(listener)?
+    vm.set_prop(server,"port",.Num(actual.to_f64()))?
+    vm.set_prop(server,"listening",.Bool(true))?
+    let _ = vm.event_op("events.prototype.emit",server,[.Str("listening")])?
+    vm.drain_jobs()?
+    while vm.get_prop(server,"listening").truth() {
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let result = try web_exchange(fd) { req =>
+            match (try vm.node_reply(req)) {
+                .Ok(reply) => reply
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("pulse http: ${e.msg}")
+                    WebReply {status:500,body:"Internal Server Error"}
+                }
+            }
+        }
+        if result is .Err(e) && !(e.kind is .BrokenPipe) { fail e.clone() }
+    }
+}
+
+pub fn Machine.listen_http(mut vm:Machine) -> u8 needs {std.sys.Net,std.tasks.Tasks,std.sys.Stdio,std.sys.Clock,std.sys.Fs} {
+    try { vm.node_loop()?; 0 } catch {
+        Fault {msg,..} => { std.sys.Stdio.eprintln("pulse http: $msg"); 1 }
+        std.sys.IoError {kind,..} => { std.sys.Stdio.eprintln("pulse http: ${kind.message()}"); 1 }
+    }
+}

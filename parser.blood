@@ -1,0 +1,671 @@
+namespace pulse
+
+priv struct JsReader {
+    tokens: Vec<Token>
+    pos: u64 = 0
+    depth: u64 = 0
+}
+
+priv fn JsReader.peek(p: JsReader, offset: u64 = 0) -> view Token {
+    p.tokens[std.num.min(p.pos + offset, p.tokens.len()-1)]
+}
+
+priv fn token_word(t: Token) -> view str {
+    if t.tag == "id" || t.tag == "op" { t.text } else { "" }
+}
+
+priv fn JsReader.at(p: JsReader, spelling: str) -> bool { token_word(p.peek()) == spelling }
+
+priv fn JsReader.eat(mut p: JsReader, spelling: str) -> bool {
+    if !p.at(spelling) { return false }
+    p.pos += 1
+    true
+}
+
+priv fn JsReader.issue(p: JsReader, msg: str) -> Syntax {
+    Syntax { line: p.peek().line, message: msg.clone() }
+}
+
+priv fn JsReader.expect(mut p: JsReader, spelling: str) fails { Syntax } {
+    if !p.eat(spelling) { fail p.issue("expected '$spelling'") }
+}
+
+priv fn JsReader.read(mut p: JsReader, tag: str) -> str fails { Syntax } {
+    if p.peek().tag != tag {
+        if tag == "id" { fail p.issue("expected an identifier") }
+        fail p.issue("expected a string")
+    }
+    let text = p.peek().text.clone()
+    p.pos += 1
+    text
+}
+
+priv fn JsReader.newline(p: JsReader) -> bool {
+    p.pos > 0 && p.tokens[p.pos-1].line < p.peek().line
+}
+
+priv fn JsReader.end(mut p: JsReader) fails { Syntax } {
+    if p.eat(";") || p.at("}") || p.peek().tag == "eof" || p.newline() { return }
+    fail p.issue("expected ';' or a line break before '${p.peek().text}'")
+}
+
+priv fn JsReader.skip_group(mut p: JsReader, left: str, right: str) fails { Syntax } {
+    p.expect(left)?
+    let level: u64 = 1
+    while level > 0 {
+        if p.peek().tag == "eof" { fail p.issue("expected '$right'") }
+        if p.at(left) { level += 1 }
+        if p.at(right) { level -= 1 }
+        if right == ">" && p.at(">>") && level >= 2 { level -= 2 }
+        if right == ">" && p.at(">>>") && level >= 3 { level -= 3 }
+        p.pos += 1
+    }
+}
+
+// Parse and discard a TypeScript annotation, without consuming a following
+// assignment, function body or expression operator.
+priv fn JsReader.skip_type(mut p: JsReader) fails { Syntax } {
+    loop {
+        if p.at("readonly") || p.at("typeof") || p.at("keyof") { p.pos += 1 }
+        if p.at("{") { p.skip_group("{", "}")? }
+        else if p.at("[") { p.skip_group("[", "]")? }
+        else if p.at("(") {
+            p.skip_group("(", ")")?
+            if p.eat("=>") { continue }
+        } else if p.peek().tag == "id" || p.peek().tag == "str" || p.peek().tag == "num" {
+            p.pos += 1
+            while p.eat(".") { let _ = p.read("id")? }
+            if p.at("<") { p.skip_group("<", ">")? }
+        } else { fail p.issue("expected a type") }
+        while p.at("[") { p.skip_group("[", "]")? }
+        if !p.eat("|") && !p.eat("&") { break }
+    }
+}
+
+// A closing ')' followed by ':' may be the true branch of a conditional.
+// Only accept a return type when an actual arrow follows the annotation.
+priv fn JsReader.return_arrow(mut p: JsReader, start: u64) -> bool {
+    let saved = p.pos
+    p.pos = start
+    let result = try p.skip_type()
+    let ok = result.is_ok() && p.at("=>")
+    p.pos = saved
+    ok
+}
+
+priv fn JsReader.arrow(mut p: JsReader) -> bool {
+    if !p.at("(") { return p.peek().tag == "id" && token_word(p.peek(1)) == "=>" }
+    let level: u64 = 0
+    for i in p.pos..p.tokens.len() {
+        let word = token_word(p.tokens[i])
+        if word == "(" { level += 1 }
+        if word == ")" {
+            level -= 1
+            if level == 0 {
+                let next = token_word(p.tokens[i+1])
+                if next == ":" { return p.return_arrow(i+2) }
+                return next == "=>"
+            }
+        }
+    }
+    false
+}
+
+// Lower a flat object parameter to a private parameter and local bindings.
+// The generated name must not capture any identifier in the source.
+priv fn JsReader.object_param(mut p: JsReader, mut setup: Vec<Js>) -> str fails { Syntax } {
+    let temp = p.unique_param()
+    p.read_pattern(mut setup,temp,false)?
+    temp
+}
+
+priv fn JsReader.unique_param(p: JsReader) -> str {
+    let temp = "__props_${p.pos}"
+    loop {
+        let found = for item in p.tokens {
+            if item.tag == "id" && item.text == temp { break true }
+        } else { false }
+        if !found { break }
+        temp.push("_")
+    }
+    temp
+}
+
+// Lower array and object bindings to a single evaluation plus indexed reads.
+// This handles React hook pairs and destructured CommonJS imports in bundles.
+priv fn JsReader.read_pattern(mut p: JsReader, mut setup: Vec<Js>, temp: str, array: bool) fails { Syntax } {
+    let end = if array { "]" } else { "}" }
+    let excluded: Vec<Js> = []
+    let index: u64 = 0
+    while !p.at(end) {
+        if array && p.eat(",") { index += 1; continue }
+        let line = p.peek().line
+        if p.eat("...") {
+            let local = p.read("id")?
+            if !p.at(end) { fail p.issue("rest binding must be last") }
+            let rest = if array {
+                let slice = Js { kind: "get", line, children: [
+                    Js { kind: "id", text: temp.clone(), line }, Js { kind: "str", text: "slice", line }
+                ] }
+                Js { kind: "call", line, children: [move slice,Js { kind: "num", text: "$index", line }] }
+            } else {
+                Js { kind: "omit", text: temp.clone(), line, children: excluded }
+            }
+            setup.push(Js { kind: "var", declaration: "let", text: local, line, children: [move rest] })
+            break
+        }
+        let key = if array { "$index" } else { p.read("id")? }
+        if !array { excluded.push(Js { kind: "str", text: key.clone(), line }) }
+        index += 1
+        let local = if array || p.eat(":") { p.read("id")? } else { key.clone() }
+        let value = Js { kind: "get", line, children: [
+            Js { kind: "id", text: temp.clone(), line },
+            Js { kind: "str", text: key, line }
+        ] }
+        if p.eat("=") {
+            let absent = Js { kind: "bin", text: "===", line, children: [
+                value.clone(), Js { kind: "id", text: "undefined", line }
+            ] }
+            value = Js { kind: "cond", line, children: [move absent,p.expr(1)?,move value] }
+        }
+        setup.push(Js { kind: "var", declaration: "let", text: local, line, children: [move value] })
+        if !p.eat(",") { break }
+    }
+    p.expect(end)?
+}
+
+priv fn JsReader.function_expr(mut p: JsReader, name: str, arrow: bool) -> Js fails { Syntax } {
+    let line = p.peek().line
+    let args: Vec<Js> = []
+    let setup: Vec<Js> = []
+    if p.at("<") { p.skip_group("<", ">")? }
+    if arrow && !p.at("(") {
+        args.push(Js { kind: "param", text: p.read("id")?, line })
+    } else {
+        p.expect("(")?
+        while !p.at(")") {
+            let param_line = p.peek().line
+            if p.eat("...") {
+                let rest = p.read("id")?
+                if p.eat(":") { p.skip_type()? }
+                if !p.at(")") { fail p.issue("rest parameter must be last and cannot have a default") }
+                args.push(Js { kind: "param", declaration: "rest", text: rest, line: param_line })
+                break
+            }
+            let key = if p.eat("{") { p.object_param(mut setup)? }
+                else if p.eat("[") {
+                    let temp = p.unique_param()
+                    p.read_pattern(mut setup,temp,true)?
+                    temp
+                } else { p.read("id")? }
+            let param = Js { kind: "param", line: param_line, text: key }
+            let _ = p.eat("?")
+            if p.eat(":") { p.skip_type()? }
+            if p.eat("=") { param.children.push(p.expr(1)?) }
+            args.push(move param)
+            if !p.eat(",") { break }
+        }
+        p.expect(")")?
+        if p.eat(":") { p.skip_type()? }
+    }
+    if arrow { p.expect("=>")? }
+    if arrow && !p.at("{") {
+        let ret = Js { kind: "return", line, children: [p.expr(1)?] }
+        setup.push(move ret)
+    } else {
+        p.expect("{")?
+        let body = p.block(false)?
+        for child in move body.children { setup.push(move child) }
+    }
+    args.push(Js { kind: "block", line, children: setup })
+    Js { kind: "fn", text: name.clone(), children: args, line, arrow }
+}
+
+priv fn JsReader.object_expr(mut p: JsReader, line: u64) -> Js fails { Syntax } {
+    let pairs: Vec<Js> = []
+    while !p.at("}") {
+        if p.at("...") {
+            pairs.push(p.spread()?)
+            if !p.eat(",") { break }
+            continue
+        }
+        let is_async = p.at("async") && p.peek(1).tag == "id" && token_word(p.peek(2)) == "("
+        if is_async { p.pos += 1 }
+        let key = p.peek().to_owned()
+        if key.tag != "id" && key.tag != "str" && key.tag != "num" { fail p.issue("expected an object key") }
+        p.pos += 1
+        let value = if p.eat(":") { p.expr(1)? }
+            else if p.at("(") { p.function_expr(key.text, false)? }
+            else if key.tag == "id" { Js { kind: "id", text: key.text.clone(), line: key.line } }
+            else { fail p.issue("expected ':' after object key") }
+        if is_async { value.declaration = "async" }
+        pairs.push(Js { kind: "pair", text: key.text, children: [move value], line: key.line })
+        if !p.eat(",") { break }
+    }
+    p.expect("}")?
+    Js { kind: "object", children: pairs, line }
+}
+
+priv fn JsReader.template_expr(mut p: JsReader) -> Js fails { Syntax } {
+    let line = p.peek().line
+    let value = Js { kind: "str", text: p.peek().text.clone(), line }
+    p.pos += 1
+    loop {
+        value = Js { kind: "bin", text: "+", line, children: [move value, p.expr(1)?] }
+        let tail = p.peek().tag == "tail"
+        if !tail && p.peek().tag != "mid" { fail p.issue("expected end of interpolation") }
+        let text = Js { kind: "str", line: p.peek().line, text: p.peek().text.clone() }
+        p.pos += 1
+        if !text.text.is_empty() { value = Js { kind: "bin", text: "+", line, children: [move value, move text] } }
+        if tail { break }
+    }
+    value
+}
+
+priv fn JsReader.spread(mut p: JsReader) -> Js fails { Syntax } {
+    let line = p.peek().line
+    p.expect("...")?
+    Js { kind: "spread", children: [p.expr(1)?], line }
+}
+
+priv fn JsReader.items(mut p: JsReader, mut items: Vec<Js>, closing: str) fails { Syntax } {
+    while !p.at(closing) {
+        items.push(if p.at("...") { p.spread()? } else { p.expr(1)? })
+        if !p.eat(",") { break }
+    }
+    p.expect(closing)?
+}
+
+priv fn JsReader.primary(mut p: JsReader) -> Js fails { Syntax } {
+    let line = p.peek().line
+    if p.peek().tag == "head" { return p.template_expr()? }
+    let is_async = p.at("async") && (token_word(p.peek(1)) == "function" || token_word(p.peek(1)) == "(" || token_word(p.peek(2)) == "=>")
+    if is_async { p.pos += 1 }
+    if p.eat("function") {
+        let name = if p.peek().tag == "id" { p.read("id")? } else { "" }
+        let f = p.function_expr(name, false)?
+        if is_async { f.declaration = "async" }
+        return f
+    }
+    if p.at("<") || p.arrow() {
+        let f = p.function_expr("", true)?
+        if is_async { f.declaration = "async" }
+        return f
+    }
+    if is_async { p.pos -= 1 }
+    if p.eat("(") {
+        let value = p.expr(1)?
+        p.expect(")")?
+        return value
+    }
+    if p.eat("{") { return p.object_expr(line)? }
+    if p.eat("[") {
+        let values: Vec<Js> = []
+        p.items(mut values, "]")?
+        return Js { kind: "array", children: values, line }
+    }
+    let tok = p.peek().to_owned()
+    match token_word(tok) {
+        "!" | "~" | "+" | "-" | "++" | "--" | "typeof" | "void" | "await" => {
+            p.pos += 1
+            return Js { kind: "unary", text: tok.text, children: [p.expr(15)?], line }
+        }
+        _ => {}
+    }
+    if tok.tag != "id" && tok.tag != "str" && tok.tag != "num" { fail p.issue("expected an expression") }
+    p.pos += 1
+    Js { kind: tok.tag, text: tok.text, line }
+}
+
+// Distinguish generic calls from less-than comparisons without consuming
+// tokens of a surrounding expression when '<' is a comparison operator.
+priv fn JsReader.type_args(mut p: JsReader) -> bool {
+    let depth: u64 = 0
+    for i in p.pos..p.tokens.len() {
+        let word = token_word(p.tokens[i])
+        if word == ";" || word == "&&" || word == "||" || word == "=" { return false }
+        if word == "<" { depth += 1 }
+        let count: u64 = match word { ">" => 1, ">>" => 2, ">>>" => 3, _ => 0 }
+        if count > depth { return false }
+        depth -= count
+        if depth == 0 {
+            if token_word(p.tokens[i+1]) != "(" { return false }
+            p.pos = i+1
+            return true
+        }
+    }
+    false
+}
+
+priv fn JsReader.chain(mut p: JsReader) -> Js fails { Syntax } {
+    let line = p.peek().line
+    let construct = p.eat("new")
+    let node = p.primary()?
+    loop {
+        if p.at("<") && p.type_args() { continue }
+        if p.eat("(") {
+            let values: Vec<Js> = [move node]
+            p.items(mut values, ")")?
+            node = Js { kind: if construct { "new" } else { "call" }, children: values, line }
+            construct = false
+        } else if p.at(".") || p.at("?.") || p.at("[") {
+            let kind = if p.eat("?.") { "optget" } else { "get" }
+            let key = if p.eat("[") {
+                let value = p.expr(1)?
+                p.expect("]")?
+                value
+            } else {
+                if kind == "get" { p.expect(".")? }
+                Js { kind: "str", text: p.read("id")?, line }
+            }
+            node = Js { kind, children: [move node, move key], line }
+        } else if !p.newline() && (p.at("++") || p.at("--")) {
+            node = Js { kind: "post", text: p.peek().text.clone(), children: [move node], line }
+            p.pos += 1
+            break
+        } else if p.eat("as") || p.eat("satisfies") {
+            p.skip_type()?
+        } else if p.at("!") && !p.newline() {
+            p.pos += 1
+        } else { break }
+    }
+    if construct { node = Js { kind: "new", children: [move node], line } }
+    node
+}
+
+priv fn js_priority(op: str) -> u64 {
+    match op {
+        "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "??=" | "&&=" | "||=" | "&=" | "|=" | "^=" | ">>=" | ">>>=" | "<<=" => 1
+        "?" => 2
+        "||" | "??" => 3
+        "&&" => 4
+        "|" => 5
+        "^" => 6
+        "&" => 7
+        "==" | "===" | "!=" | "!==" => 8
+        "<" | ">" | "<=" | ">=" | "in" | "instanceof" => 9
+        "<<" | ">>" | ">>>" => 10
+        "+" | "-" => 11
+        "*" | "/" | "%" => 12
+        "**" => 13
+        _ => 0
+    }
+}
+
+priv fn JsReader.expr(mut p: JsReader, min: u64) -> Js fails { Syntax } {
+    if p.depth > 160 { fail p.issue("expression too deeply nested") }
+    p.depth += 1
+    let left = p.chain()?
+    loop {
+        let op = token_word(p.peek()).to_owned()
+        let priority = js_priority(op)
+        if priority < min { break }
+        let line = p.peek().line
+        p.pos += 1
+        if priority == 1 && left.kind != "id" && left.kind != "get" { fail p.issue("invalid assignment target") }
+        if op == "?" {
+            let yes = p.expr(1)?
+            p.expect(":")?
+            left = Js { kind: "cond", children: [move left, move yes, p.expr(1)?], line }
+        } else {
+            let right = p.expr(if priority == 1 || op == "**" { priority } else { priority + 1 })?
+            left = Js { kind: if priority == 1 { "assign" } else { "bin" }, text: op, children: [move left, move right], line }
+        }
+    }
+    p.depth -= 1
+    left
+}
+
+priv fn JsReader.variables(mut p: JsReader) -> Js fails { Syntax } {
+    let line = p.peek().line
+    let declaration = p.peek().text.clone()
+    let strict = declaration == "const"
+    p.pos += 1
+    let vars: Vec<Js> = []
+    loop {
+        let start = p.peek().line
+        if p.at("[") || p.at("{") {
+            let array = p.at("[")
+            p.pos += 1
+            let temp = p.unique_param()
+            let extra: Vec<Js> = []
+            p.read_pattern(mut extra,temp,array)?
+            if p.eat(":") { p.skip_type()? }
+            p.expect("=")?
+            vars.push(Js {kind:"var", text:move temp, declaration:declaration.clone(), line:start, children:[p.expr(1)?]})
+            for item in move extra {
+                item.declaration = declaration.clone()
+                vars.push(move item)
+            }
+            if !p.eat(",") { break }
+            continue
+        }
+        let name = p.read("id")?
+        let decl = Js { kind: "var", declaration: declaration.clone(), text: name, line: start }
+        if p.eat(":") { p.skip_type()? }
+        if p.eat("=") { decl.children.push(p.expr(1)?) }
+        else if strict && !p.at("of") { fail p.issue("expected '=' in const declaration") }
+        if vars.is_empty() && !p.at(",") { return decl }
+        vars.push(move decl)
+        if !p.eat(",") { break }
+    }
+    Js { kind: "seq", declaration, children: vars, line }
+}
+
+priv fn binding(source: str, local: str, line: u64) -> Js {
+    Js { kind: "binding", text: source.clone(), children: [Js { kind: "id", text: local.clone(), line }], line }
+}
+
+priv fn JsReader.bindings(mut p: JsReader, mut list: Vec<Js>, exports: bool) fails { Syntax } {
+    p.expect("{")?
+    while !p.at("}") {
+        let line = p.peek().line
+        let type_only = p.at("type") && p.peek(1).tag == "id" && token_word(p.peek(1)) != "as"
+        if type_only { p.pos += 1 }
+        let left = p.read("id")?
+        let right = if p.eat("as") { p.read("id")? } else { left.clone() }
+        if !type_only {
+            if exports { list.push(binding(right, left, line)) }
+            else { list.push(binding(left, right, line)) }
+        }
+        if !p.eat(",") { break }
+    }
+    p.expect("}")?
+}
+
+priv fn JsReader.import_stmt(mut p: JsReader, line: u64) -> Js fails { Syntax } {
+    let list: Vec<Js> = []
+    let type_only = p.eat("type")
+    if p.peek().tag != "str" {
+        if p.peek().tag == "id" {
+            list.push(binding("default", p.read("id")?, line))
+            let _ = p.eat(",")
+        }
+        if p.eat("*") {
+            p.expect("as")?
+            list.push(binding("*", p.read("id")?, line))
+        } else if p.at("{") { p.bindings(mut list, false)? }
+        p.expect("from")?
+    }
+    let path = p.read("str")?
+    p.end()?
+    if type_only { return Js { kind: "empty", line } }
+    Js { kind: "import", text: path, children: list, line }
+}
+
+priv fn JsReader.for_stmt(mut p: JsReader, line: u64) -> Js fails { Syntax } {
+    let async_iter = p.eat("await")
+    p.expect("(")?
+    let init = if p.at("const") || p.at("let") || p.at("var") { p.variables()? }
+        else if p.at(";") { Js { kind: "empty", line } }
+        else { Js { kind: "expr", line, children: [p.expr(1)?] } }
+    if init.kind == "var" && p.eat("of") {
+        let iterable = p.expr(1)?
+        p.expect(")")?
+        // Read one chunk for each iteration. No additional read is requested
+        // until the body (including any awaits) has finished or continued.
+        if async_iter {
+            let cursor = p.unique_param()
+            let factory = Js {kind:"get",line,children:[Js {kind:"id",text:"Pulse",line},Js {kind:"str",text:"iterate",line}]}
+            let call = Js {kind:"call",line,children:[move factory,move iterable]}
+            let handle = Js {kind:"id",line,text:cursor.clone()}
+            let setup = Js {kind:"var",line,declaration:"const",text:move cursor,children:[move call]}
+            let advance = Js {kind:"get",line,children:[handle.clone(),Js {kind:"str",text:"advance",line}]}
+            let next = Js {kind:"call",line,children:[move advance]}
+            let condition = Js {kind:"unary",line,text:"await",children:[move next]}
+            let value = Js {kind:"get",line,children:[handle.clone(),Js {kind:"str",text:"value",line}]}
+            let item = Js {kind:"var",line,declaration:init.declaration,text:init.text,children:[move value]}
+            let body = Js {kind:"block",line,children:[move item,p.stmt()?]}
+            let cycle = Js {kind:"for",line,children:[Js {kind:"empty",line},move condition,Js {kind:"empty",line},move body]}
+            let close = Js {kind:"get",line,children:[move handle,Js {kind:"str",text:"close",line}]}
+            let finish = Js {kind:"expr",line,children:[Js {kind:"call",line,children:[move close]}]}
+            let guard = Js {kind:"try",line,children:[move cycle,Js {kind:"empty",line},move finish]}
+            return Js {kind:"block",line,children:[move setup,move guard]}
+        }
+        return Js { kind: "of", declaration: init.declaration, text: init.text, line, children: [move iterable, p.stmt()?] }
+    }
+    if async_iter { fail p.issue("expected of in for await loop") }
+    p.expect(";")?
+    let check = if p.at(";") { Js { kind: "empty", line } } else { p.expr(1)? }
+    p.expect(";")?
+    let update = if p.at(")") { Js { kind: "empty", line } } else { p.expr(1)? }
+    p.expect(")")?
+    Js { kind: "for", line, children: [move init, move check, move update, p.stmt()?] }
+}
+
+priv fn JsReader.stmt(mut p: JsReader) -> Js fails { Syntax } {
+    if p.depth > 160 { fail p.issue("statement too deeply nested") }
+    p.depth += 1
+    let node = p.statement()?
+    p.depth -= 1
+    node
+}
+
+priv fn JsReader.statement(mut p: JsReader) -> Js fails { Syntax } {
+    let line = p.peek().line
+    if p.eat(";") { return Js { kind: "empty", line } }
+    if p.eat("{") { return p.block(false)? }
+    if p.eat("import") { return p.import_stmt(line)? }
+    if p.eat("export") {
+        if p.eat("default") {
+            let value = p.expr(1)?
+            if value.kind != "fn" { p.end()? } else { let _ = p.eat(";") }
+            return Js { kind: "default", children: [move value], line }
+        }
+        if p.at("{") {
+            let list: Vec<Js> = []
+            p.bindings(mut list, true)?
+            p.end()?
+            return Js { kind: "exports", children: list, line }
+        }
+        let declaration = p.stmt()?
+        if declaration.kind == "empty" { return declaration }
+        if declaration.kind != "decl" && declaration.kind != "var" && declaration.kind != "seq" { fail p.issue("expected an export declaration") }
+        return Js { kind: "export", line, children: [move declaration] }
+    }
+    if p.at("type") && p.peek(1).tag == "id" {
+        p.pos += 2
+        if p.at("<") { p.skip_group("<", ">")? }
+        p.expect("=")?
+        p.skip_type()?
+        p.end()?
+        return Js { kind: "empty", line }
+    }
+    if p.eat("interface") {
+        let _ = p.read("id")?
+        if p.at("<") { p.skip_group("<", ">")? }
+        if p.eat("extends") { p.skip_type()? }
+        p.skip_group("{", "}")?
+        return Js { kind: "empty", line }
+    }
+    if p.eat("try") {
+        p.expect("{")?
+        let body = p.block(false)?
+        let name = ""
+        let caught = Js {kind:"empty"}
+        let cleanup = Js {kind:"empty"}
+        if p.eat("catch") {
+            if p.eat("(") {
+                name = p.read("id")?
+                if p.eat(":") { p.skip_type()? }
+                p.expect(")")?
+            }
+            p.expect("{")?
+            caught = p.block(false)?
+        }
+        if p.eat("finally") {
+            p.expect("{")?
+            cleanup = p.block(false)?
+        }
+        if caught.kind == "empty" && cleanup.kind == "empty" { fail p.issue("expected catch or finally") }
+        return Js {kind:"try", text: move name, line, children:[move body, move caught, move cleanup]}
+    }
+    let is_async = p.at("async") && token_word(p.peek(1)) == "function"
+    if is_async { p.pos += 1 }
+    if p.eat("function") {
+        let name = p.read("id")?
+        let f = p.function_expr(name, false)?
+        if is_async { f.declaration = "async" }
+        return Js { kind: "decl", text: name, children: [move f], line }
+    }
+    if p.at("let") || p.at("const") || p.at("var") {
+        let decl = p.variables()?
+        p.end()?
+        return decl
+    }
+    if p.eat("for") { return p.for_stmt(line)? }
+    if p.at("if") || p.at("while") {
+        let kind = p.read("id")?
+        p.expect("(")?
+        let condition = p.expr(1)?
+        p.expect(")")?
+        let children: Vec<Js> = [move condition, p.stmt()?]
+        if kind == "if" && p.eat("else") { children.push(p.stmt()?) }
+        return Js { kind, line, children }
+    }
+    if p.at("return") || p.at("throw") || p.at("break") || p.at("continue") {
+        let kind = p.read("id")?
+        let children: Vec<Js> = []
+        if kind == "throw" && p.newline() { fail p.issue("newline after throw") }
+        if kind == "throw" || (kind == "return" && !p.at(";") && !p.at("}") && !p.newline() && p.peek().tag != "eof") {
+            children.push(p.expr(1)?)
+        }
+        p.end()?
+        return Js { kind, line, children }
+    }
+    let value = p.expr(1)?
+    p.end()?
+    Js { kind: "expr", children: [move value], line }
+}
+
+priv fn JsReader.block(mut p: JsReader, root: bool) -> Js fails { Syntax } {
+    let line = p.peek().line
+    let statements: Vec<Js> = []
+    while p.peek().tag != "eof" && !p.at("}") {
+        statements.push(p.stmt()?)
+    }
+    if !root { p.expect("}")? }
+    else if p.peek().tag != "eof" { fail p.issue("unexpected '}'") }
+    Js { kind: "block", children: statements, line }
+}
+
+// Long left-associative chains can create deep trees without a recursive
+// parse. Check them as well before passing the AST to other visitors.
+priv fn check_js_depth(node: Js, depth: u64) fails { Syntax } {
+    if depth > 160 { fail Syntax { line: node.line, message: "expression too deeply nested" } }
+    for child in node.children { check_js_depth(child, depth+1)? }
+}
+
+pub fn parse_js(source: str) -> Result<Js,str> {
+    try {
+        let tokens = if source.contains("\r") {
+            js_tokens(source.replace("\r\n", "\n").replace("\r", "\n"))?
+        } else { js_tokens(source)? }
+        let p = JsReader { tokens }
+        let root = p.block(true)?
+        check_js_depth(root, 0)?
+        .Ok(move root)
+    } catch {
+        Syntax { line, message } => .Err("line $line: $message")
+    }
+}

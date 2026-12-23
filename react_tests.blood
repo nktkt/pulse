@@ -1,0 +1,114 @@
+namespace pulse
+
+test "server rendering, children, style, context and JSX runtimes" {
+    provide { Fixture } {
+        let src = """
+            import React, {createContext, useContext, useEffect, useState} from 'react'
+            import {renderToString, renderToStaticMarkup} from 'react-dom/server'
+            import {jsx} from 'react/jsx-runtime'
+            const Theme = createContext("default")
+            function Head({name, ...props}) {
+              const [n] = useState(() => 5)
+              useEffect(() => console.log("should not run"), [])
+              return <h1 {...props} className={useContext(Theme)}>{name}{n}</h1>
+            }
+            const tree = <Theme.Provider value="light"><Head name="A & B" style={{fontSize:16,opacity:0.5}}/></Theme.Provider>
+            console.log(renderToStaticMarkup(tree))
+            console.log(renderToString(<Head name="X"/>))
+            const item = jsx('b', {children:'アイス'})
+            console.log(React.isValidElement(item),React.Children.count([item,1]))
+            console.log(renderToStaticMarkup(React.cloneElement(item,{title:'a'},'ok')))
+            """
+        assert dispatch(["-e",src],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.trim() == """
+            <h1 style="font-size:16px;opacity:0.5" class="light">A &amp; B5</h1>
+            <h1 class="default">X<!-- -->5</h1>
+            true 2
+            <b title="a">ok</b>
+            """
+    }
+}
+
+test "keyed function components retain state and identity during moves" {
+    provide { Fixture } {
+        let src = """
+            const { createRoot } = require('react-dom/client')
+            const { useState, useRef, useMemo, useEffect } = require('react')
+            const trace = []
+            function Row({name}) {
+              const [n,set] = useState(0)
+              const el = useRef(null)
+              const label = useMemo(() => name + n, [name,n])
+              useEffect(() => {
+                trace.push('+' + el.current.textContent)
+                return () => trace.push('-' + label)
+              }, [label])
+              return <button ref={el} id={name} onClick={() => set(x => x+1)}>{label}</button>
+            }
+            const root = createRoot(document.body)
+            const list = names => <div>{names.map(name => <Row key={name} name={name}/>)}</div>
+            root.render(list(['a','b']))
+            const a = document.getElementById('a')
+            a.click()
+            root.render(list(['b','a']))
+            a.click()
+            console.log(a === document.querySelector('#a'), document.body.textContent)
+            root.render(list(['a']))
+            root.unmount()
+            console.log(trace.join(' '),document.body.children.length)
+            """
+        assert dispatch(["-e",src],0) == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out == "true b0a2\n+a0 +b0 -a0 +a1 -a1 +a2 -b0 -a2 0\n"
+    }
+}
+
+test "hydrate attaches handlers to existing elements and renders portals, refs and reducers" {
+    provide { Fixture } {
+        let code = """
+            import {hydrateRoot} from 'react-dom/client'
+            import {createPortal} from 'react-dom'
+            import {renderToString} from 'react-dom/server'
+            import {createRef, useReducer, useCallback, useLayoutEffect} from 'react'
+            const ref = createRef()
+            function App() {
+              const [n,dispatch] = useReducer((a,b)=>a+b,1)
+              const click = useCallback(() => dispatch(2),[])
+              useLayoutEffect(() => { document.title = 'v'+n },[n])
+              return <div><button ref={ref} onClick={click}>数{n}</button></div>
+            }
+            const container = document.createElement('main')
+            const other = document.createElement('aside')
+            container.innerHTML = renderToString(<App/>)
+            const before = container.querySelector('button')
+            const root = hydrateRoot(container,<App/>)
+            before.click()
+            console.log(before === ref.current, container.innerHTML, document.title)
+            root.render(createPortal(<b>別</b>,other))
+            console.log(ref.current,other.innerHTML)
+            root.unmount()
+            console.log(other.childElementCount)
+            """
+        assert dispatch(["-e",code],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "true <div><button>数3</button></div> v3\nnull <b>別</b>\n0\n"
+    }
+}
+
+test "minified TSX bundles use the native DOM and file modules" {
+    provide { Fixture } {
+        std.sys.write_text("app.tsx","""
+            import {createRoot} from "react-dom/client"
+            import {readFile,writeFile} from "node:fs/promises"
+            import {join} from "path"
+            const file = join(".", "name.txt")
+            await writeFile(file, "A&B")
+            const name: string = await readFile(file,"utf-8")
+            const root = createRoot(document.body)
+            root.render(<div>{name}</div>)
+            console.log(document.body.innerHTML)
+            """)?
+        assert dispatch(["build","app.tsx","--minify"],0) == 0
+        assert dispatch(["dist/app.js"],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.ends_with("<div>A&amp;B</div>\n")
+    }
+}

@@ -1,0 +1,388 @@
+namespace pulse
+
+// JS bitwise operations first narrow finite numbers to the low 32 bits.
+priv fn word32(n: f64) -> u64 {
+    if !n.is_finite() { return 0 }
+    n.trunc().rem_euclid(4294967296.0).to_u64() & 4294967295
+}
+
+priv fn signed32(n: u64) -> i64 {
+    let bits = (n & 4294967295).to_i64()
+    if bits >= 2147483648 { bits - 4294967296 } else { bits }
+}
+
+priv fn binary(vm: Machine, op: str, a: Val, b: Val) -> Val fails { Fault } {
+    if op == "+" && (a is .Str(_) || b is .Str(_)) {
+        return .Str("${vm.display(a)}${vm.display(b)}")
+    }
+    let x = a.number()
+    let y = b.number()
+    if a is .Str(s) {
+        if b is .Str(t) {
+            match op {
+                "<" => return .Bool(s < t)
+                ">" => return .Bool(s > t)
+                "<=" => return .Bool(s <= t)
+                ">=" => return .Bool(s >= t)
+                _ => {}
+            }
+        }
+    }
+    match op {
+        "instanceof" => {
+            let .Native(ctor) = b else { fail Fault { msg: "Expected a built-in constructor" } }
+            let .Obj(i) = a else { return .Bool(false) }
+            let tag = vm.heap[i].tag
+            .Bool(match ctor {
+                "Promise" => tag == "promise"
+                "Array" => tag == "array"
+                "Buffer" => tag == "buffer"
+                "events" => tag == "emitter"
+                "Object" => true
+                "Error" => tag == "error"
+                "TypeError" | "RangeError" => tag == "error" && vm.display(vm.get_prop(a,"name")) == ctor
+                _ => false
+            })
+        }
+        "===" => .Bool(a == b)
+        "!==" => .Bool(a != b)
+        "==" | "!=" => {
+            let eq = if a is .Null | .Undef { b is .Null | .Undef }
+                else if b is .Null | .Undef { false }
+                else if a.js_type() == b.js_type() { a == b }
+                else { x == y }
+            .Bool(if op == "==" { eq } else { !eq })
+        }
+        "+" => .Num(x + y)
+        "-" => .Num(x - y)
+        "*" => .Num(x * y)
+        "/" => .Num(x / y)
+        "%" => .Num(x - (x / y).trunc() * y)
+        "**" => .Num(x.pow(y))
+        "&" => .Num(signed32(word32(x) & word32(y)).to_f64())
+        "|" => .Num(signed32(word32(x) | word32(y)).to_f64())
+        "^" => .Num(signed32(word32(x) ^ word32(y)).to_f64())
+        "<<" => .Num(signed32(word32(x) << (word32(y) & 31)).to_f64())
+        ">>" => .Num((signed32(word32(x)) >> (word32(y) & 31).to_i64()).to_f64())
+        ">>>" => .Num((word32(x) >> (word32(y) & 31)).to_f64())
+        ">" => .Bool(x > y)
+        "<" => .Bool(x < y)
+        ">=" => .Bool(x >= y)
+        "<=" => .Bool(x <= y)
+        "&&" | "||" | "??" => b.clone()
+        _ => fail Fault { msg: "Unsupported operator '$op'" }
+    }
+}
+
+priv fn Machine.assign(mut vm: Machine, scope: u64, node: Js) -> Val needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let lhs = node.children[0]
+    let target = Val.Undef
+    let key = lhs.text.clone()
+    let owner = scope
+    let previous = if lhs.kind == "id" {
+        owner = vm.owner(scope, key) ?? fail Fault { msg: "Cannot assign undeclared '$key'" }
+        if vm.scopes[owner].constants.contains(key) { fail Fault { msg: "Cannot reassign constant '$key'" } }
+        vm.variable(scope, key)?
+    } else if lhs.kind == "get" {
+        target = vm.eval(scope, lhs.children[0])?
+        let sub = vm.eval(scope, lhs.children[1])?
+        key = vm.display(sub)
+        vm.get_prop(target, key)
+    } else { fail Fault { msg: "Invalid assignment target" } }
+    let op = node.text
+    if op == "??=" && !(previous is .Null | .Undef) { return previous }
+    if op == "&&=" && !previous.truth() { return previous }
+    if op == "||=" && previous.truth() { return previous }
+    let result = if op == "++" || op == "--" {
+        Val.Num(previous.number() + (if op == "++" { 1.0 } else { -1.0 }))
+    } else {
+        let rhs = vm.eval(scope, node.children[1])?
+        if op == "=" { rhs } else { binary(vm, op[..op.len() - 1], previous, rhs)? }
+    }
+    if lhs.kind == "id" { vm.bind(owner, key, result.clone()) }
+    else { vm.set_prop(target, key, result.clone())? }
+    if node.kind == "post" { previous } else { result }
+}
+
+priv fn Machine.loop_body(mut vm: Machine, scope: u64, body: Js) -> bool needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if vm.threads.id != 0 && std.tasks.scope_cancelled() { fail Fault {kind:"exit",value:.Num(1.0)} }
+    match (try vm.eval(scope, body)) {
+        .Ok(_) => true
+        .Err(e) if e.kind == "break" => false
+        .Err(e) if e.kind == "continue" => true
+        .Err(e) => fail e
+    }
+}
+
+pub fn Machine.eval(mut vm: Machine, scope: u64, node: Js) -> Val needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if vm.depth >= 384 { fail Fault { msg: "Maximum expression depth exceeded", line: node.line } }
+    vm.depth += 1
+    defer { vm.depth -= 1 }
+    if vm.trace.active { return vm.traced(scope,node)? }
+    let nested = node.kind is "block" | "for" | "of" | "try"
+    let active = if nested { vm.scopes.len() } else { scope }
+    if nested { vm.scopes.push(Scope { parent: scope }) }
+    defer {
+        if nested && !vm.scopes[active].captured && vm.scopes.len() == active + 1 {
+            let _ = try vm.scopes.pop()
+        }
+    }
+    vm.step(active, node) catch {
+        e => {
+            if e.line > 0 || e.kind != "error" { fail e }
+            fail Fault { line: node.line, ..e }
+        }
+    }
+}
+
+pub fn Machine.step(mut vm: Machine, scope: u64, node: Js) -> Val needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let parts = node.children
+    let text = node.text
+    match node.kind {
+        "num" => .Num(std.num.parse_f64(text.replace("_","")) ?? fail Fault { msg: "Invalid number '$text'" })
+        "str" => .Str(text.clone())
+        "id" => vm.variable(scope, text)?
+        "empty" => .Undef
+        "fn" => vm.closure(scope, node)
+        "expr" | "export" | "default" => vm.eval(scope, parts[0])?
+        "block" | "seq" => {
+            for item in parts {
+                if item.kind == "decl" && !vm.replaying() {
+                    let callable = vm.closure(scope, item.children[0])
+                    vm.bind(scope, item.text, move callable)
+                }
+            }
+            let result = Val.Undef
+            for item in parts {
+                if item.kind != "decl" { result = vm.eval(scope, item)? }
+            }
+            result
+        }
+        "var" | "decl" => {
+            let val = if parts.is_empty() { Val.Undef } else { vm.eval(scope, parts[0])? }
+            let target = scope
+            if node.declaration == "var" {
+                while target != 0 && !vm.scopes[target].boundary { target = vm.scopes[target].parent }
+            }
+            if node.declaration == "const" { let _ = vm.scopes[target].constants.insert(text.clone()) }
+            vm.bind(target, text, move val)
+            .Undef
+        }
+        "return" => {
+            let val = if parts.is_empty() { Val.Undef } else { vm.eval(scope, parts[0])? }
+            fail Fault { kind: "return", value: move val }
+        }
+        "break" | "continue" => fail Fault { kind: node.kind.clone() }
+        "throw" => {
+            let val = vm.eval(scope, parts[0])?
+            fail Fault { msg: vm.display(val), value: move val, line: node.line }
+        }
+        "try" => {
+            let outcome = try vm.eval(scope, parts[0])
+            if outcome is .Err(e) {
+                if e.kind == "error" && parts[1].kind != "empty" {
+                    if !text.is_empty() { vm.bind(scope, text, vm.fault_value(e)) }
+                    outcome = try vm.eval(scope, parts[1])
+                }
+            }
+            if outcome is .Err(e) {
+                if e.kind is "suspend" | "exit" { fail e.clone() }
+            }
+            if parts[2].kind != "empty" { let _ = vm.eval(scope, parts[2])? }
+            match outcome { .Ok(result) => result, .Err(e) => fail e }
+
+        }
+        "while" | "for" => {
+            let offset: u64 = if node.kind == "for" { 1 } else { 0 }
+            if offset == 1 { let _ = vm.eval(scope, parts[0])? }
+            loop {
+                if parts[offset].kind != "empty" && !vm.eval(scope, parts[offset])?.truth() { break }
+                if !vm.loop_body(scope, parts[parts.len() - 1])? { break }
+                if offset == 1 { let _ = vm.eval(scope, parts[2])? }
+            }
+            .Undef
+        }
+        "of" => {
+            let collection = vm.eval(scope, parts[0])?
+            let items = vm.iter_values(collection)?
+            if node.declaration == "const" { let _ = vm.scopes[scope].constants.insert(text.clone()) }
+            for item in items {
+                vm.bind(scope, text, item.clone())
+                if !vm.loop_body(scope, parts[1])? { break }
+            }
+            .Undef
+        }
+        "if" | "cond" => {
+            if vm.eval(scope, parts[0])?.truth() { vm.eval(scope, parts[1])? }
+            else if parts.len() > 2 { vm.eval(scope, parts[2])? }
+            else { .Undef }
+        }
+        "array" => {
+            let items = vm.eval_list(scope,parts,0)?
+            vm.array(move items)
+        }
+        "omit" => {
+            let source = vm.variable(scope,text)?
+            if source is .Null | .Undef { fail Fault { msg: "Cannot destructure null or undefined" } }
+            let cell = Cell {}
+            vm.spread_props(source,mut cell)?
+            for key in parts { let _ = cell.fields.shift_remove(key.text) }
+            vm.alloc(move cell)
+        }
+        "object" => {
+            let cell = Cell {}
+            for pair in parts {
+                let v = vm.eval(scope, pair.children[0])?
+                if pair.kind == "spread" { vm.spread_props(v,mut cell)? }
+                else { cell.fields.insert(pair.text.clone(), move v) }
+            }
+            vm.alloc(move cell)
+        }
+        "assign" | "post" => vm.assign(scope, node)?
+        "unary" => {
+            if text is "++" | "--" { return vm.assign(scope, node)? }
+            if text == "typeof" && parts[0].kind == "id" && (try vm.variable(scope, parts[0].text)) is .Err {
+                return .Str("undefined")
+            }
+            let val = vm.eval(scope, parts[0])?
+            match text {
+                "!" => .Bool(!val.truth())
+                "~" => .Num(signed32(word32(val.number()) ^ 4294967295).to_f64())
+                "-" => .Num(-val.number())
+                "+" => .Num(val.number())
+                "typeof" => .Str(val.js_type())
+                "void" => .Undef
+                "await" => vm.await_value(val)?
+                _ => fail Fault { msg: "Unsupported unary '$text'" }
+            }
+        }
+        "bin" => {
+            let lhs = vm.eval(scope, parts[0])?
+            if text == "&&" && !lhs.truth() { return lhs }
+            if text == "||" && lhs.truth() { return lhs }
+            if text == "??" && !(lhs is .Null | .Undef) { return lhs }
+            let rhs = vm.eval(scope, parts[1])?
+            binary(vm, text, lhs, rhs)?
+        }
+        "get" | "optget" => {
+            let target = vm.eval(scope, parts[0])?
+            if target is .Null | .Undef {
+                if node.kind == "optget" { return .Undef }
+                fail Fault { msg: "Cannot read property of ${vm.display(target)}" }
+            }
+            let key = vm.eval(scope, parts[1])?
+            vm.get_prop(target, vm.display(key))
+        }
+        "call" | "new" => {
+            let refnode = parts[0]
+            let receiver = Val.Undef
+            let callee = if refnode.kind is "get" | "optget" {
+                receiver = vm.eval(scope, refnode.children[0])?
+                if refnode.kind == "optget" && (receiver is .Null | .Undef) { return .Undef }
+                let sub = vm.eval(scope, refnode.children[1])?
+                let key = vm.display(sub)
+                let f = vm.get_prop(receiver, key)
+                if f is .Undef { fail Fault { msg: "Unknown method '$key'" } }
+                f
+            } else { vm.eval(scope, refnode)? }
+            let args = vm.eval_list(scope,parts,1)?
+            vm.call(callee, receiver, args)?
+        }
+        _ => fail Fault { msg: "Unsupported syntax '${node.kind}'" }
+    }
+}
+
+// Evaluate each operand only once. Expansion happens before the next item,
+// so a later expression can mutate the input without changing earlier copies.
+priv fn Machine.eval_list(mut vm: Machine, scope: u64, nodes: Vec<Js>, start: u64) -> Vec<Val>
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let values: Vec<Val> = []
+    for i in start..nodes.len() {
+        if nodes[i].kind == "spread" {
+            let source = vm.eval(scope,nodes[i].children[0])?
+            let items = vm.iter_values(source)?
+            for item in move items { values.push(move item) }
+        } else { values.push(vm.eval(scope,nodes[i])?) }
+    }
+    values
+}
+
+// Object spread copies own properties. Only the indexed values of arrays,
+// strings and Buffers are enumerable, never the VM's private backing data.
+priv fn Machine.spread_props(vm: Machine, value: Val, mut out: Cell) fails { Fault } {
+    if value is .Str(_) || (value is .Obj(i) && (vm.heap[i].tag is "array" | "buffer")) {
+        let indexed = vm.iter_values(value)?
+        for j in 0..indexed.len() { out.fields.insert("$j",indexed[j].clone()) }
+    }
+    if value is .Obj(i) {
+        for (key,item) in vm.heap[i].fields.entries() {
+            out.fields.insert(key.clone(),item.clone())
+        }
+    }
+}
+
+pub fn Machine.iter_values(vm: Machine, value: Val) -> Vec<Val> fails { Fault } {
+    match value {
+        .Str(s) => char_values(s)
+        .Obj(i) if vm.heap[i].tag == "array" => vm.heap[i].items.clone()
+        .Obj(i) if vm.heap[i].tag == "buffer" => {
+            let bytes = vm.buffer_bytes(value) ?? []
+            let values: Vec<Val> = []
+            for byte in bytes { values.push(.Num(byte.to_f64())) }
+            values
+        }
+        _ => fail Fault { msg: "Expected an iterable array, string or Buffer" }
+    }
+}
+
+pub fn Machine.call(mut vm: Machine, callable: Val, receiver: Val, args: Vec<Val>) -> Val needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if callable is .Resolver {id, reject} {
+        vm.resolve_once(id, reject, argument(args, 0))
+        return .Undef
+    }
+    if callable is .Native(name) { return vm.builtin(name, receiver, args)? }
+    let .Func(i) = callable else { fail Fault { msg: "Value is not callable" } }
+    let fn_def = vm.funcs[i].clone()
+    let scope = vm.scopes.len()
+    vm.scopes.push(Scope { parent: fn_def.scope, boundary: true })
+    defer {
+        if !vm.scopes[scope].captured && vm.scopes.len() == scope + 1 {
+            let _ = try vm.scopes.pop()
+        }
+    }
+    let parts = fn_def.node.children
+    if !fn_def.node.text.is_empty() { vm.bind(scope, fn_def.node.text, callable.clone()) }
+    if !fn_def.node.arrow { vm.bind(scope, "this", receiver.clone()) }
+    let last = parts.len() - 1
+    for p in 0..last {
+        if parts[p].declaration == "rest" {
+            let tail = vm.array(args.slice(std.num.min(p,args.len()),args.len()))
+            vm.bind(scope,parts[p].text,move tail)
+            break
+        }
+        let v = args.get_cloned(p) ?? .Undef
+        if v is .Undef && !parts[p].children.is_empty() {
+            v = vm.eval(scope, parts[p].children[0])?
+        }
+        vm.bind(scope, parts[p].text, move v)
+    }
+    if fn_def.node.declaration == "async" {
+        vm.scopes[scope].captured = true
+        return vm.async_call(scope, parts[last])?
+    }
+    match (try vm.eval(scope, parts[last])) {
+        .Err(e) if e.kind == "return" => e.value
+        .Err(e) => fail e
+        .Ok(_) => .Undef
+    }
+}
+
+test "closures capture outer scope and return using control flow" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let vm = Machine {}
+        vm.bind(0, "n", .Num(6.0))
+        let body = Js { kind: "block", children: [Js { kind: "return", children: [Js { kind: "id", text: "n" }] }] }
+        let f = vm.closure(0, Js {kind: "fn", children: [move body]})
+        assert vm.call(f, .Undef, [])? == .Num(6.0)
+    }
+}

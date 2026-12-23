@@ -1,0 +1,273 @@
+namespace pulse
+
+// Verify the compressed bytes before parsing. If several SRI algorithms are
+// present, a match from a weaker algorithm cannot overrule a stronger one.
+pub fn registry_integrity(data: Vec<u8>, integrity: str) -> bool {
+    if integrity.is_empty() || integrity.len() > 8192 { return false }
+    let tokens = integrity.split_whitespace()
+    let algorithm: u64 = 0
+    for token in tokens {
+        if token.starts_with("sha512-") { algorithm = 512; break }
+        if token.starts_with("sha384-") { algorithm = 384 }
+        if token.starts_with("sha256-") && algorithm == 0 { algorithm = 256 }
+    }
+    let digest = match algorithm {
+        512 => std.enc.base64_str(std.crypto.sha512(data), .Standard)
+        384 => std.enc.base64_str(std.crypto.sha384(data), .Standard)
+        256 => std.enc.base64_str(std.crypto.sha256(data), .Standard)
+        _ => return false
+    }
+    tokens.contains("sha$algorithm-$digest")
+}
+
+priv const TGZ_LIMIT: u64 = 67108864
+priv const TAR_LIMIT: u64 = 134217728
+priv const TAR_ENTRIES: u64 = 25000
+priv const TAR_PATH_LIMIT: u64 = 1024
+
+priv struct TarError { message: str }
+priv fn tar_error(message: str) -> TarError { TarError { message: message.clone() } }
+
+priv struct TarEntry {
+    path: str
+    offset: u64
+    size: u64
+    directory: bool
+}
+
+// Octal fields here are at most 12 bytes. Do not interpret GNU signed binary sizes.
+priv fn tar_octal(field: [u8]) -> u64 fails { TarError } {
+    let n: u64 = 0
+    let digits = false
+    let done = false
+    for b in field {
+        if b == 0 || b == ' ' {
+            if digits || b == 0 { done = true }
+            continue
+        }
+        if done || b < '0' || b > '7' { fail tar_error("Invalid tar octal field") }
+        n = n * 8 + (b - '0').to_u64()
+        digits = true
+    }
+    if !digits { fail tar_error("Missing tar octal field") }
+    n
+}
+
+priv fn tar_checksum(header: [u8]) -> u64 {
+    let sum: u64 = 0
+    for i in 0..512 {
+        sum += if i >= 148 && i < 156 { 32 } else { header[i].to_u64() }
+    }
+    sum
+}
+
+priv fn tar_text(field: [u8]) -> str fails { TarError } {
+    let end = std.bytes.find_byte(field, 0, field.len(), 0)
+    std.text.from_utf8_slice(field[..end]) ?? fail tar_error("Invalid UTF-8 tar path")
+}
+
+priv fn tar_name(header: [u8]) -> str fails { TarError } {
+    let name = tar_text(header[..100])?
+    if std.bytes.eq(header[257..263], b"ustar\0") {
+        let prefix = tar_text(header[345..500])?
+        if !prefix.is_empty() { return "$prefix/$name" }
+    }
+    name
+}
+
+priv fn tar_path(name: str, directory: bool) -> str fails { TarError } {
+    if name.len() > TAR_PATH_LIMIT { fail tar_error("Archive path too long") }
+    let path = if name.starts_with("./") { name[2..].clone() } else { name.clone() }
+    if directory && (path == "package" || path == "package/") { return "" }
+    if !path.starts_with("package/") { fail tar_error("Expected an npm package/ archive") }
+    let end = if directory && path.ends_with("/") { path.len() - 1 } else { path.len() }
+    let relative = path[8..end].clone()
+    let parts = relative.split("/")
+    if parts.len() > 48 { fail tar_error("Archive directory nesting limit exceeded") }
+    for part in parts {
+        if part.is_empty() || part.len() > 255 || part == ".." || part == "." {
+            fail tar_error("Unsafe tar path component")
+        }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if b < 32 || b == 127 || b == '\\' || b == ':' {
+                fail tar_error("Unsafe byte in tar path")
+            }
+        }
+    }
+    relative
+}
+
+priv struct TarPax {
+    path: Option<str> = .None
+    size: Option<u64> = .None
+}
+
+// PAX record lengths count bytes (including decimal length, space, LF).
+priv fn tar_pax(data: [u8], global: bool) -> TarPax fails { TarError } {
+    if data.len() > 65536 { fail tar_error("PAX header too long") }
+    let result = TarPax {}
+    let i: u64 = 0
+    while i < data.len() {
+        let start = i
+        let length: u64 = 0
+        while i < data.len() && std.text.is_ascii_digit(data[i]) {
+            length = length * 10 + (data[i] - '0').to_u64()
+            if length > data.len() { fail tar_error("Invalid PAX length") }
+            i += 1
+        }
+        let end = start + length
+        if i == start || end > data.len() || end <= i + 2 || data[i] != ' ' || data[end - 1] != '\n' {
+            fail tar_error("Malformed PAX record")
+        }
+        let line = std.text.from_utf8_slice(data[i + 1..end - 1]) ?? fail tar_error("Invalid PAX text")
+        let pair = line.split_once("=") ?? fail tar_error("Malformed PAX field")
+        match pair.before {
+            "path" => {
+                if global || result.path.is_some() { fail tar_error("Ambiguous PAX path") }
+                result.path = .Some(pair.after.clone())
+            }
+            "size" => {
+                if global || result.size.is_some() { fail tar_error("Ambiguous PAX size") }
+                result.size = .Some(std.num.parse_u64(pair.after) ?? fail tar_error("Invalid PAX size"))
+            }
+            "linkpath" => fail tar_error("Tar links are unsupported")
+            _ if pair.before.starts_with("GNU.sparse") => fail tar_error("Sparse files are unsupported")
+            _ => {}
+        }
+        i = end
+    }
+    result
+}
+
+priv fn tar_scan(raw: [u8]) -> Vec<TarEntry> fails { TarError } {
+    if raw.len() % 512 != 0 { fail tar_error("Truncated tar block") }
+    let entries: Vec<TarEntry> = []
+    let metadata: Option<TarPax> = .None
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < raw.len() {
+        let header = raw[at..at + 512]
+        if header[0] == 0 {
+            if raw.len() - at < 1024 || metadata.is_some() { fail tar_error("Truncated tar end marker") }
+            for b in raw[at..] {
+                if b != 0 { fail tar_error("Unexpected trailing tar data") }
+            }
+            return entries
+        }
+        count += 1
+        if count > TAR_ENTRIES { fail tar_error("Too many tar entries") }
+        if tar_checksum(header) != tar_octal(header[148..156])? {
+            fail tar_error("Tar header checksum mismatch")
+        }
+        if !std.bytes.eq(header[257..262], b"ustar") { fail tar_error("Expected USTAR header") }
+        let size = tar_octal(header[124..136])?
+        let start = at + 512
+        if size > raw.len() - start { fail tar_error("Truncated tar payload") }
+        let data = raw[start..start + size]
+        at = start + ((size + 511) / 512) * 512
+        let kind = header[156]
+        if kind == 'x' || kind == 'g' || kind == 'L' {
+            if metadata.is_some() { fail tar_error("Multiple tar extension headers") }
+            if kind == 'L' {
+                if size > TAR_PATH_LIMIT + 1 { fail tar_error("GNU tar path too long") }
+                metadata = .Some(TarPax { path: .Some(tar_text(data)?) })
+            } else {
+                let pax = tar_pax(data, kind == 'g')?
+                if kind == 'x' { metadata = .Some(move pax) }
+            }
+            continue
+        }
+        let directory = kind == '5'
+        if kind != '0' && kind != 0 && !directory {
+            fail tar_error("Unsupported tar entry (links and special files are not allowed)")
+        }
+        if directory && size != 0 { fail tar_error("Unexpected directory payload") }
+        let pax = metadata ?? TarPax {}
+        metadata = .None
+        if (pax.size ?? size) != size { fail tar_error("PAX size disagrees with tar header") }
+        let name = pax.path ?? tar_name(header)?
+        let path = tar_path(name, directory)?
+        if path.is_empty() { continue }
+        entries.push(TarEntry { path, offset: start, size, directory })
+    }
+    fail tar_error("Missing tar end marker")
+}
+
+priv fn tar_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+priv fn tar_extract(raw: [u8], entries: Vec<TarEntry>, dir: str, verify: bool) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError, TarError } {
+    let files: u64 = 0
+    let dirs: u64 = 0
+    for entry in entries {
+        let components = entry.path.split("/")
+        let path = dir.clone()
+        for i in 0..components.len() {
+            path = std.path.join(path, components[i])
+            if i + 1 == components.len() && !entry.directory {
+                let content = raw[entry.offset..entry.offset + entry.size]
+                if verify {
+                    let stored = std.sys.Fs.read_regular_bounded_nofollow(path,entry.size)?
+                    if !std.bytes.eq(stored.view_range(0,stored.len()),content) { fail tar_error("Installed file differs from the locked archive: $path") }
+                } else {
+                    tar_write(path,content)?
+                }
+                files += 1
+            } else if std.sys.Fs.exists(path)? {
+                if !(std.sys.Fs.lstat(path)?.kind is .Dir) { fail tar_error("Expected a directory in tar path") }
+            } else {
+                if verify { fail tar_error("Missing directory: $path") }
+                dirs += 1
+                if dirs > TAR_ENTRIES { fail tar_error("Too many tar directories") }
+                std.sys.Fs.create_dir(path)?
+            }
+        }
+    }
+    if files == 0 { fail tar_error("No files in npm archive") }
+    files
+}
+
+@derive(Copy)
+pub struct ArchiveBudget {
+    size: u64 = 0
+    entries: u64 = 0
+}
+
+// Fresh installs use a private staging directory. Frozen installs also verify
+// previously unpacked files against the locked tarballs without overwriting edits.
+pub fn registry_unpack(data: Vec<u8>, integrity: str, dir: str, verify: bool, mut budget: ArchiveBudget) -> Result<u64, str>
+    needs { std.sys.Fs } {
+    if data.len() > TGZ_LIMIT { return .Err("npm tarball exceeds 64 MiB") }
+    if !registry_integrity(data, integrity) {
+        return .Err("npm tarball failed integrity verification (expected SHA-512, SHA-384 or SHA-256 SRI)")
+    }
+    let raw = match (try std.compress.gzip.decompress(data, TAR_LIMIT)) {
+        .Ok(bytes) => bytes
+        .Err(e) => return .Err("Cannot decompress npm tarball (128 MiB limit): $e")
+    }
+    let entries = match (try tar_scan(raw)) {
+        .Ok(items) => items
+        .Err(e) => return .Err(e.message)
+    }
+    budget.size += raw.len()
+    budget.entries += entries.len()
+    if budget.size > 1073741824 || budget.entries > 100000 { return .Err("npm graph exceeds 1 GiB or 100,000 entries") }
+    if !verify && (try std.sys.Fs.create_dir_mode(dir, 448)) is .Err(e) {
+        return .Err("Cannot create $dir: ${e.kind.message()}")
+    }
+    let result: Result<u64, str> = try {
+        .Ok(tar_extract(raw, entries, dir, verify)?)
+    } catch {
+        TarError { message } => .Err(message)
+        std.sys.IoError { path, kind } => .Err("Archive file $path: ${kind.message()}")
+    }
+    if !verify && result is .Err {
+        if (try std.sys.Fs.remove_tree(dir)) is .Err(e) { return .Err("Cannot clean up $dir: ${e.kind.message()}") }
+    }
+    result
+}

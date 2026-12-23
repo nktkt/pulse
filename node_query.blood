@@ -1,0 +1,164 @@
+namespace pulse
+
+// The legacy querystring API uses %20 for spaces and preserves the marks
+// accepted by encodeURIComponent. Parsing also accepts '+' for a space.
+priv fn nqs_escape(text: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out,text,.Component)
+    out.replace("%21","!").replace("%27","'").replace("%28","(").replace("%29",")").replace("%2A","*")
+}
+
+priv fn nqs_unescape(text: str, form: bool) -> str {
+    let out = ""
+    if form { std.enc.push_percent_decode_form_lossy(mut out,text) }
+    else { std.enc.push_percent_decode_lossy(mut out,text) }
+    out
+}
+
+priv fn nqs_sep(arg: Val, fallback: str) -> str {
+    if arg is .Str(value) && !value.is_empty() { return value.clone() }
+    fallback.clone()
+}
+
+priv fn nqs_atom(value: Val) -> str {
+    match value {
+        .Str(text) => text.clone()
+        .Num(n) if n.is_finite() => js_num_text(n)
+        .Bool(b) => if b { "true" } else { "false" }
+        _ => ""
+    }
+}
+
+priv fn Machine.nqs_codec(mut vm: Machine, fn_value: Val, value: str, decode: bool) -> str
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if fn_value.js_type() != "function" {
+        return if decode { nqs_unescape(value,true) } else { nqs_escape(value) }
+    }
+    let input = if decode { value.replace("+","%20") } else { value.clone() }
+    let result = vm.call(fn_value,.Undef,[.Str(move input)])?
+    vm.display(result)
+}
+
+priv fn Machine.nqs_stringify(mut vm: Machine, obj: Val, sep: str, eq: str, opts: Val) -> str
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let .Obj(i) = obj else { return "" }
+    let codec = vm.get_prop(opts,"encodeURIComponent")
+    let parts: Vec<str> = []
+    let keys = vm.heap[i].fields.keys()
+    for key in keys {
+        let encoded = vm.nqs_codec(codec,key,false)?
+        let value = vm.get_prop(obj,key)
+        let values: Vec<Val> = if value is .Obj(j) && vm.heap[j].tag == "array" {
+            vm.heap[j].items.clone()
+        } else { [move value] }
+        for item in values {
+            let text = vm.nqs_codec(codec,nqs_atom(item),false)?
+            parts.push("$encoded$eq$text")
+        }
+    }
+    std.text.join(parts,sep)
+}
+
+priv fn Machine.nqs_parse(mut vm: Machine, source: Val, sep: str, eq: str, opts: Val) -> Val
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let codec = vm.get_prop(opts,"decodeURIComponent")
+    let obj = Cell {}
+    let .Str(text) = source else { return vm.alloc(move obj) }
+    let max = vm.get_prop(opts,"maxKeys")
+    let limit: u64 = if max is .Num(n) { std.num.max(n.to_i32_sat(),0).to_u64() } else { 1000 }
+    let start: u64 = 0
+    let count: u64 = 0
+    while start < text.len() && (limit == 0 || count < limit) {
+        let end = text.find_from(sep,start) ?? text.len()
+        let raw = text[start..end].clone()
+        start = end + sep.len()
+        count += 1
+        if raw.is_empty() { continue }
+        let pair = raw.split_once(eq) ?? std.text.Pair { before:raw.clone(), after:"" }
+        let key = vm.nqs_codec(codec,pair.before,true)?
+        let value = Val.Str(vm.nqs_codec(codec,pair.after,true)?)
+        match obj.fields.lookup(key) {
+            .None => obj.fields.insert(move key,move value)
+            .Some(.Obj(index)) => vm.heap[index].items.push(move value)
+            .Some(prior) => obj.fields.insert(move key,vm.array([prior.clone(),move value]))
+        }
+    }
+    vm.alloc(move obj)
+}
+
+// Decoder cells retain only the incomplete suffix of a chunk (at most three
+// bytes). Finalization flushes this suffix through the shared Buffer codecs.
+priv fn nqs_ready(bytes: Vec<u8>, encoding: str) -> u64 {
+    let n = bytes.len()
+    if n == 0 { return 0 }
+    match encoding {
+        "base64" | "base64url" => n - n % 3
+        "utf16le" => {
+            let even = n - n % 2
+            if even >= 2 && bytes[even-1] >= 216 && bytes[even-1] <= 219 { return even-2 }
+            even
+        }
+        "utf8" => {
+            let i = n - 1
+            while i > 0 && n-i < 4 && (bytes[i] & 192) == 128 { i -= 1 }
+            let c = bytes[i]
+            let width: u64 = if c >= 194 && c < 224 { 2 }
+                else if c >= 224 && c < 240 { 3 }
+                else if c >= 240 && c <= 244 { 4 }
+                else { 1 }
+            if n-i < width { i } else { n }
+        }
+        _ => n
+    }
+}
+
+priv fn Machine.nqs_decoder(mut vm: Machine, arg: Val) -> Val fails { Fault } {
+    let codec = std.text.ascii_lower_str(nqs_sep(arg,"utf8"))
+    let encoding = match codec {
+        "utf8" | "utf-8" => "utf8"
+        "utf16le" | "utf-16le" | "ucs-2" | "ucs2" => "utf16le"
+        "latin1" | "binary" => "latin1"
+        "base64" | "base64url" | "ascii" | "hex" => codec.clone()
+        _ => fail Fault {msg:"Unknown encoding: $codec"}
+    }
+    let decoder = Cell {tag:"string_decoder"}
+    decoder.fields.insert("encoding",.Str(move encoding))
+    decoder.fields.insert("write",.Native("string_decoder.write"))
+    decoder.fields.insert("end",.Native("string_decoder.end"))
+    vm.alloc(move decoder)
+}
+
+priv fn Machine.nqs_chunk(mut vm: Machine, receiver: Val, input: Val, final: bool) -> Val fails { Fault } {
+    let .Obj(i) = receiver else { fail Fault {msg:"Expected a StringDecoder receiver"} }
+    if vm.heap[i].tag != "string_decoder" { fail Fault {msg:"Expected a StringDecoder receiver"} }
+    let encoding = nqs_sep(vm.get_prop(receiver,"encoding"), "utf8")
+    if !final && input is .Str(_) { return input.clone() }
+    let bytes: Vec<u8> = []
+    for item in vm.heap[i].items { bytes.push(item.number().to_u8()) }
+    if !(final && input is .Undef) {
+        let data = if input is .Str(text) { std.bytes.of_str(text) }
+            else { vm.buffer_bytes(input) ?? fail Fault {msg:"Expected a Buffer"} }
+        for b in data { bytes.push(b) }
+    }
+    let end = if final { bytes.len() } else { nqs_ready(bytes,encoding) }
+    let text = buffer_decode(bytes.view_of()[..end],encoding)?
+    vm.heap[i].items.clear()
+    for j in end..bytes.len() { vm.heap[i].items.push(.Num(bytes[j].to_f64())) }
+    .Str(move text)
+}
+
+pub fn Machine.query_api(mut vm: Machine, name: str, receiver: Val, args: Vec<Val>) -> Val
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let first = argument(args,0)
+    let sep = nqs_sep(argument(args,1),"&")
+    let eq = nqs_sep(argument(args,2),"=")
+    match name {
+        "querystring.stringify" | "querystring.encode" => .Str(vm.nqs_stringify(first,sep,eq,argument(args,3))?)
+        "querystring.parse" | "querystring.decode" => vm.nqs_parse(first,sep,eq,argument(args,3))?
+        "querystring.escape" => .Str(nqs_escape(vm.display(first)))
+        "querystring.unescape" => .Str(nqs_unescape(vm.display(first),argument(args,1).truth()))
+        "string_decoder.StringDecoder" => vm.nqs_decoder(first)?
+        "string_decoder.write" | "string_decoder.end" => vm.nqs_chunk(receiver,first,name == "string_decoder.end")?
+        _ => fail Fault {msg:"Unsupported API '$name'"}
+    }
+}

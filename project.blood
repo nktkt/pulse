@@ -1,0 +1,110 @@
+namespace pulse
+
+@derive(std.Json)
+priv struct ProjectManifest {
+    scripts: Map<str, str> = Map.new()
+}
+
+pub fn read_scripts() -> Result<Map<str, str>, str> needs { std.sys.Fs } {
+    let data = try std.sys.Fs.read_regular_bounded("package.json", std.u64.MAX)
+    match data {
+        .Err(e) => {
+            if e.kind is .NotFound { return .Ok(Map.new()) }
+            .Err("Cannot read package.json: ${e.kind.message()}")
+        }
+        .Ok(bytes) => {
+            match (try std.json.decode_bytes<ProjectManifest>(bytes)) {
+                .Ok(manifest) => .Ok(manifest.scripts)
+                .Err(e) => .Err("Invalid package.json at byte ${e.at} (expected ${e.expected})")
+            }
+        }
+    }
+}
+
+// Keep generated package names usable when the directory has spaces or non-ASCII text.
+priv fn package_name(path: str) -> str {
+    let name = std.text.ascii_lower_str(std.path.file_name(path) ?? "")
+    if name.is_empty() || name.len() > 214 || name == "node_modules" || name == "favicon.ico" {
+        return "pulse-app"
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if std.text.is_ascii_alnum(b) { continue }
+        if i == 0 || (b != '-' && b != '_' && b != '.') { return "pulse-app" }
+    }
+    name
+}
+
+priv fn project_files(name: str) -> Map<str, str> {
+    let files = Map.new<str, str>()
+    files.insert("package.json", """
+        {
+          "name": "$name",
+          "private": true,
+          "type": "module",
+          "scripts": {
+            "start": "pulse run index.ts",
+            "test": "pulse test",
+            "build": "pulse build index.ts --outdir dist"
+          }
+        }
+        """)
+    files.insert("index.ts", """
+        import { greet } from "./greet.ts";
+
+        console.log(greet(process.argv[2]));
+        """)
+    files.insert("greet.ts", """
+        export function greet(name: string = "Pulse"): string {
+          return "Hello, " + name + "!";
+        }
+        """)
+    files.insert("greet.test.ts", """
+        import { test, expect } from "pulse:test";
+        import { greet } from "./greet.ts";
+
+        test("greets a visitor by name", () => {
+          expect(greet("Ada")).toBe("Hello, Ada!");
+        });
+
+        test("defaults to Pulse", () => {
+          expect(greet()).toBe("Hello, Pulse!");
+        });
+        """)
+    files
+}
+
+priv fn create_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    if (try std.sys.Fs.write_all(fd, content)) is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail e.with_path(path)
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+priv fn scaffold(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let files = project_files(package_name(std.sys.Fs.resolve(dir)?))
+    // Preflight the whole template, then use exclusive creation for each file.
+    for leaf in files.keys_view() {
+        let path = std.path.join(dir, leaf)
+        if std.sys.Fs.exists(path)? { fail std.sys.IoError { path, kind: .Exists } }
+    }
+    files.for_each { leaf, content =>
+        create_file(std.path.join(dir, leaf), "$content\n")?
+    }
+    let ignore = std.path.join(dir, ".gitignore")
+    if !std.sys.Fs.exists(ignore)? { create_file(ignore, "node_modules/\n.pulse-cache/\ndist/\n.env\n")? }
+}
+
+pub fn init_project(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if (try scaffold(dir)) is .Err(e) {
+        std.sys.Stdio.eprintln("pulse init: ${e.path}: ${e.kind.message()}")
+        return 1
+    }
+    let next = if dir == "." { "" } else { "  cd -- ${std.os.shell_quote(dir)}\n" }
+    let guide = "Created a TypeScript project in $dir\n\n${next}  pulse run start\n  pulse test\n  pulse run build\n"
+    if (try std.sys.Stdio.write_out(guide)) is .Err { return 1 }
+    0
+}

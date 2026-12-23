@@ -1,0 +1,15 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/pulse
+/bin/
+/dist/
+node_modules/
+.env
+.DS_Store
+.pulse-cache/

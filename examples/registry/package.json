@@ -1,0 +1,13 @@
+{
+  "name": "pulse-npm-example",
+  "private": true,
+  "scripts": {
+    "start": "pulse app.tsx",
+    "build": "pulse build app.tsx --minify"
+  },
+  "dependencies": {
+    "is-number": "7.0.0",
+    "is-odd": "3.0.1",
+    "left-pad": "1.3.0"
+  }
+}

@@ -1,0 +1,105 @@
+namespace pulse
+
+test "verify SRI digests and honor the strongest available algorithm" {
+    let text = std.bytes.of_str("abc")
+    let digest = "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="
+    assert registry_integrity(text, digest)
+    assert !registry_integrity(text, "$digest sha512-invalid")
+    assert !registry_integrity(std.bytes.of_str("xyz"), digest)
+    assert !registry_integrity(text, "sha1-abc")
+}
+
+test "only accept paths within the package root" {
+    assert tar_path("package/lib/foo.ts", false)? == "lib/foo.ts"
+    assert tar_path("package/lib/", true)? == "lib"
+    for name in ["package/", "other/root", "package/../x", "/tmp/file", "package/../../x", "package/a//x", "package/a\\b", "package/C:x"] {
+        assert (try tar_path(name, false)) is .Err
+    }
+}
+
+// Build tiny USTAR fixtures in memory. These tests need no network or external archiver.
+priv fn test_tar_octal(mut header: std.bytes.Bytes, start: u64, width: u64, value: u64) {
+    let n = value
+    for i in 0..width {
+        header.set(start + width - i - 1, '0' + (n % 8).to_u8())
+        n /= 8
+    }
+}
+
+pub fn test_tar_add(mut bytes: std.bytes.Bytes, name: str, kind: u8, contents: str) {
+    let h = std.bytes.Bytes.zeroed(512)
+    h.copy_from_str(0, name, 0, name.len())
+    test_tar_octal(mut h, 124, 11, contents.len())
+    h.set(156, kind)
+    h.copy_from_str(257, "ustar", 0, 5)
+    let sum = tar_checksum(h)
+    test_tar_octal(mut h, 148, 6, sum)
+    bytes.push_bytes(h)
+    bytes.push_str(contents)
+    let aligned = ((bytes.len() + 511) / 512) * 512
+    bytes.resize(aligned, 0)
+}
+
+priv fn test_tar_unpack(input: std.bytes.Bytes) -> Result<u64, str> needs { std.sys.Fs } {
+    let bytes = input.clone()
+    let n = bytes.len() + 1024
+    bytes.resize(n, 0)
+    let data = std.compress.gzip.compress(bytes)
+    let digest = std.enc.base64_str(std.crypto.sha512(data), .Standard)
+    let budget = ArchiveBudget {}
+    registry_unpack(data, "sha512-$digest", "dest", false, mut budget)
+}
+
+test "extract a verified npm package including PAX paths and UTF-8" {
+    provide { std.sys.MemFs } {
+        let bytes = std.bytes.Bytes.new()
+        test_tar_add(mut bytes, "package/", '5', "")
+        test_tar_add(mut bytes, "package/package.json", '0', r#"{"name":"demo"}"#)
+        test_tar_add(mut bytes, "package/lib/index.ts", '0', "こんにちは")
+        test_tar_add(mut bytes, "PaxHeader", 'x', "25 path=package/hello.ts\n")
+        test_tar_add(mut bytes, "package/placeholder", '0', "hello")
+        assert test_tar_unpack(bytes) is .Ok(3)
+        assert std.sys.Fs.read_text("dest/lib/index.ts")? == "こんにちは"
+        assert std.sys.Fs.read_text("dest/hello.ts")? == "hello"
+        assert !std.sys.Fs.exists("dest/placeholder")?
+    }
+}
+
+test "reject links, bad checksums and PAX path escapes before publication" {
+    provide { std.sys.MemFs } {
+        let kinds: Vec<u8> = ['1', '2', '3', '4', '6']
+        for kind in kinds {
+            let link = std.bytes.Bytes.new()
+            test_tar_add(mut link, "package/tool", kind, "")
+            assert test_tar_unpack(link) is .Err
+        }
+        let unsafe = std.bytes.Bytes.new()
+        test_tar_add(mut unsafe, "PaxHeader", 'x', "21 path=package/../x\n")
+        test_tar_add(mut unsafe, "package/placeholder", '0', "unsafe")
+        assert test_tar_unpack(unsafe) is .Err
+        let broken = std.bytes.Bytes.new()
+        test_tar_add(mut broken, "package/index.js", '0', "x")
+        broken.set(0, 'Q')
+        assert test_tar_unpack(broken) is .Err
+        assert !std.sys.Fs.exists("dest")?
+        assert !std.sys.Fs.exists("x")?
+    }
+}
+
+test "duplicate entries roll back and an existing destination is never touched" {
+    provide { std.sys.MemFs } {
+        let bytes = std.bytes.Bytes.new()
+        test_tar_add(mut bytes, "package/index.js", '0', "new")
+        test_tar_add(mut bytes, "package/index.js", '0', "another")
+        assert test_tar_unpack(bytes) is .Err
+        assert !std.sys.Fs.exists("dest")?
+        std.sys.Fs.make_dir_all("existing")?
+        std.sys.write_text("existing/index.js", "original")?
+        std.sys.Fs.symlink("existing", "dest")?
+        let valid = std.bytes.Bytes.new()
+        test_tar_add(mut valid, "package/index.js", '0', "replacement")
+        assert test_tar_unpack(valid) is .Err
+        assert std.sys.Fs.read_text("existing/index.js")? == "original"
+        assert std.sys.Fs.read_link("dest")? == "existing"
+    }
+}

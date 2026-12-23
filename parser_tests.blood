@@ -1,0 +1,95 @@
+namespace pulse
+
+test "typed function, template and modules" {
+    let parsed = parse_js(r#"import {test as it} from "node:test";
+        export function greet(name: string = "World"): string { return `Hello, ${name}!` }
+        it("greets", () => { console.log(greet()) })
+        "#)
+    assert parsed.is_ok()
+}
+
+test "expressions" {
+    let v = parse_js("f(a => a * 2, (b: string) => b.length)")
+    assert v.is_ok()
+}
+
+test "compiled JavaScript" {
+    let v = parse_js(r#"(function(){let local=expr; return {"prop":local};})();"#)
+    assert v.is_ok()
+}
+
+test "arrow parameters, generics and a conditional with grouped expressions" {
+    let root = parse_js("const f = <T>(x: T): T => x; f<number>(ok ? (1 + 2 * 3) : 0)")
+    assert root.is_ok()
+    if root is .Ok(ast) {
+        let call = ast.children[1].children[0]
+        assert call.kind == "call"
+        let choice = call.children[1]
+        assert choice.kind == "cond"
+        assert choice.children[1].text == "+"
+        assert choice.children[1].children[1].text == "*"
+    }
+}
+
+test "object methods and await" {
+    assert parse_js(r#"serve({port, async fetch(req: Request) {
+        const path = new URL(req.url).pathname
+        if (path === "/") return Response.json({path})
+        return new Response(await req.text())
+    }})"#).is_ok()
+}
+
+test "for of and ordinary for loops" {
+    let result = parse_js(r#"let n = 0, a = [1,2,3]
+        for (const x of a) n += x
+        for (let i=0; i<a.length; i++) { if (i===1) continue; n -= a[i] }
+        while (n > 0) n--"#)
+    assert result.is_ok()
+    if result is .Ok(ast) {
+        assert ast.children[0].kind == "seq"
+        assert ast.children[1].kind == "of"
+        assert ast.children[2].children[2].kind == "post"
+        assert ast.children[3].kind == "while"
+    }
+}
+
+test "import names and aliases are preserved" {
+    let result = parse_js(r#"import util, { hello as greet } from "./lib.ts"
+        export { greet as welcome }
+        export default util"#)
+    assert result.is_ok()
+    if result is .Ok(ast) {
+        assert ast.children[0].children[0].text == "default"
+        assert ast.children[0].children[1].text == "hello"
+        assert ast.children[0].children[1].children[0].text == "greet"
+        assert ast.children[1].children[0].text == "welcome"
+        assert ast.children[2].kind == "default"
+    }
+}
+
+test "number bases and escaped Unicode are normalized" {
+    let result = parse_js(r#"const xs = [0xff, 0b101, 0o11, 1_000, .5, "\ud83d\ude00"]"#)
+    assert result.is_ok()
+    if result is .Ok(ast) {
+        let values = ast.children[0].children[0].children
+        assert values[0].text == "255"
+        assert values[1].text == "5"
+        assert values[2].text == "9"
+        assert values[3].text == "1000"
+        assert values[4].text == "0.5"
+        assert values[5].text == "😀"
+    }
+}
+
+test "syntax errors include line numbers and reject malformed input" {
+    let result = parse_js("// a\r\nconst n = ;")
+    assert result.is_err()
+    if result is .Err(msg) { assert msg.starts_with("line 2:") }
+    assert parse_js("/* missing terminator").is_err()
+    assert parse_js(r#"`a${oops"#).is_err()
+    assert parse_js("4 = 5").is_err()
+    assert parse_js("1__2").is_err()
+    let chain = "obj"
+    for _ in 0..200 { chain.push(".item") }
+    assert parse_js(chain).is_err()
+}

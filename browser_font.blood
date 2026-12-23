@@ -1,0 +1,126 @@
+namespace pulse
+
+// Only load system TrueType faces. No remote fonts, native text libraries or
+// external tools. The same advance widths feed layout and the scan converter.
+pub struct Typeface {
+    data: Vec<u8> = []
+    em: f64 = 2048.0
+    cmap: u64 = 0
+    loca: u64 = 0
+    glyf: u64 = 0
+    hmtx: u64 = 0
+    metrics: u64 = 0
+    long_offsets: bool = true
+    glyphs: u64 = 0
+}
+
+pub struct Fonts {
+    regular: Typeface = Typeface {}
+    bold: Typeface = Typeface {}
+    wide: Typeface = Typeface {}
+}
+
+priv fn be16(bytes: [u8], i:u64) -> u64 {
+    if i+1 >= bytes.len() { return 0 }
+    bytes[i].to_u64()*256 + bytes[i+1].to_u64()
+}
+
+priv fn be32(bytes: [u8], i:u64) -> u64 {
+    be16(bytes,i)*65536 + be16(bytes,i+2)
+}
+
+priv fn signed_short(bytes:[u8],i:u64) -> f64 {
+    let v = be16(bytes,i)
+    if v < 32768 { v.to_f64() } else { v.to_f64()-65536.0 }
+}
+
+priv fn load_typeface(file:str) -> Typeface needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded(file,33554432) ?? return Typeface {}
+    let table = Map.new<str,u64>()
+    let num = be16(data,4)
+    if num > 512 || data.len() < 12 + num*16 { return Typeface {} }
+    for j in 0..num {
+        let i = 12+16*j
+        let name = std.text.from_utf8_slice(data.view_range(i,i+4)) ?? continue
+        table.insert(move name,be32(data,i+8))
+    }
+    let head = table.lookup("head") ?? return Typeface {}
+    let cmap = table.lookup("cmap") ?? return Typeface {}
+    let hhea = table.lookup("hhea") ?? return Typeface {}
+    let face = Typeface {
+        em:be16(data,head+18).to_f64()
+        long_offsets:be16(data,head+50)==1
+        loca:table.lookup("loca") ?? return Typeface {}
+        glyf:table.lookup("glyf") ?? return Typeface {}
+        hmtx:table.lookup("hmtx") ?? return Typeface {}
+        metrics:be16(data,hhea+34)
+        glyphs:be16(data,(table.lookup("maxp") ?? return Typeface {})+4)
+    }
+    if face.em < 16.0 || face.metrics == 0 { return Typeface {} }
+    for j in 0..be16(data,cmap+2) {
+        let start = cmap + be32(data,cmap+8+8*j)
+        if be16(data,start) == 4 { face.cmap = start; break }
+    }
+    if face.cmap != 0 { face.data = data.into_vec() }
+    face
+}
+
+pub fn system_fonts() -> Fonts needs {std.sys.Fs} {
+    let dir = "/System/Library/Fonts/Supplemental"
+    let regular = load_typeface("$dir/Arial.ttf")
+    let bold = load_typeface("$dir/Arial Bold.ttf")
+    let wide = load_typeface("$dir/Arial Unicode.ttf")
+    if regular.data.is_empty() { regular = load_typeface("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf") }
+    if bold.data.is_empty() { bold = load_typeface("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf") }
+    Fonts {regular,bold,wide}
+}
+
+pub fn Fonts.face(fonts:Fonts,c:u32,bold:bool) -> view Typeface {
+    if c >= 0x2e80 && !fonts.wide.data.is_empty() { return fonts.wide }
+    if bold && !fonts.bold.data.is_empty() { return fonts.bold }
+    if !fonts.regular.data.is_empty() { return fonts.regular }
+    fonts.wide
+}
+
+// OpenType format 4, including indirect glyph arrays.
+pub fn Typeface.glyph(f:Typeface,cp:u32) -> u64 {
+    if cp > 65534 || f.cmap == 0 { return 0 }
+    let code = cp.to_u64()
+    let n = be16(f.data,f.cmap+6)/2
+    let ends = f.cmap+14
+    let lo:u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = (lo+hi)/2
+        if be16(f.data,ends+2*mid) < code { lo = mid+1 } else { hi = mid }
+    }
+    if lo >= n { return 0 }
+    let begin = ends+2*n+2+lo*2
+    let first = be16(f.data,begin)
+    if first > code { return 0 }
+    let delta = be16(f.data,begin+2*n)
+    let pos = begin+4*n
+    let offset = be16(f.data,pos)
+    let glyph = if offset == 0 { code } else { be16(f.data,pos+offset+2*(code-first)) }
+    if glyph == 0 { return 0 }
+    let gid = (glyph+delta)%65536
+    if gid < f.glyphs { gid } else { 0 }
+}
+
+pub fn Typeface.advance(f:Typeface,gid:u64,size:f64) -> f64 {
+    if f.metrics == 0 { return size*0.6 }
+    size*be16(f.data,f.hmtx+4*std.num.min(gid,f.metrics-1)).to_f64()/f.em
+}
+
+pub fn Fonts.measure(fonts:Fonts,text:str,size:f64,bold:bool) -> f64 {
+    let width = 0.0
+    for c in text.chars() {
+        let f = fonts.face(c,bold)
+        width += f.advance(f.glyph(c),size)
+    }
+    width
+}
+
+pub fn Typeface.offset(f:Typeface,gid:u64) -> u64 {
+    f.glyf + (if f.long_offsets { be32(f.data,f.loca+4*gid) } else { 2*be16(f.data,f.loca+2*gid) })
+}

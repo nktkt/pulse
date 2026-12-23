@@ -1,0 +1,196 @@
+namespace pulse
+
+// Cells stay indexed for the lifetime of a script. A stale setter cannot change
+// the state of a different instance when its key is mounted again.
+pub struct Hook {
+    root: u64
+    kind: str
+    key: str
+    generation: u64 = 0
+    live: bool = true
+    initialized: bool = false
+    value: Val = .Undef
+    deps: Val = .Undef
+    cleanup: Val = .Undef
+    pending: Val = .Undef
+    reducer: Val = .Undef
+}
+
+priv fn Machine.same_deps(vm: Machine,a:Val,b:Val) -> bool {
+    let .Obj(i) = a else { return false }
+    let .Obj(j) = b else { return false }
+    vm.heap[i].tag == "array" && vm.heap[j].tag == "array" && vm.heap[i].items == vm.heap[j].items
+}
+
+pub fn Machine.hook(mut vm: Machine,name:str,args:Vec<Val>) -> Val
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if vm.react.component.is_empty() { fail Fault {msg:"$name must be called in a component"} }
+    let a = argument(args,0)
+    let b = argument(args,1)
+    if name == "React.useContext" { return vm.get_prop(a,"current") }
+    if name == "React.use" {
+        let .Obj(i) = a else { fail Fault {msg:"use() expects a context or Promise"} }
+        if vm.heap[i].tag == "context" { return vm.get_prop(a,"current") }
+        if vm.heap[i].tag != "promise" { fail Fault {msg:"use() expects a context or Promise"} }
+        let promise = vm.heap[i].promise
+        if !vm.events.promises[promise].done {
+            fail Fault {kind:"react_suspend",msg:"A pending resource needs a Suspense boundary",value:a}
+        }
+        return vm.wait_result(a)?
+    }
+    let key = "${vm.react.component}:${vm.react.cursor}"
+    vm.react.cursor += 1
+    let client = vm.react.active != 0
+    let root = if client { vm.react.active-1 } else { 0 }
+    let slot = Hook {root,kind:name.clone(),key:key.clone()}
+    let id = vm.react.hooks.len()
+    let background = client && vm.react.background
+    if client {
+        if vm.react.roots[root].slots.lookup(key) is .Some(old) {
+            id = old
+            slot = vm.react.hooks[id].clone()
+            if slot.kind != name { fail Fault {msg:"Hook order changed: expected ${slot.kind}, got $name"} }
+        } else {
+            // Reserve the handle so closures can capture it. A discarded
+            // component's setter remains inert, even if this key is remounted.
+            let placeholder = slot.clone()
+            placeholder.live = false
+            vm.react.hooks.push(move placeholder)
+        }
+        slot.generation = vm.react.roots[root].generation+1
+        if background {
+            if vm.react.roots[root].work.updates.lookup(id) is .Some(next) { slot.value = next.clone() }
+        }
+    }
+    let changed = !slot.initialized || !vm.same_deps(slot.deps,b)
+    let result = match name {
+        "React.useState" | "React.useReducer" => {
+            let reducer = name == "React.useReducer"
+            if reducer { slot.reducer = a.clone() }
+            if !slot.initialized {
+                let init = argument(args,2)
+                slot.value = if reducer {
+                    if init.js_type() == "function" { vm.call(init,.Undef,[move b])? } else { b }
+                } else if a.js_type() == "function" { vm.call(a,.Undef,[])? } else { a }
+            }
+            vm.array([slot.value.clone(), .Native(if client { "React.set#$id" } else { "React.serverSet" })])
+        }
+        "React.useTransition" => {
+            let pending = client && (vm.react.roots[root].actions.contains(id) ||
+                (!background && vm.react.roots[root].work.indicators.contains(id)))
+            vm.array([.Bool(pending),.Native(if client { "React.transition#$id" } else { "React.serverSet" })])
+        }
+        "React.useDeferredValue" => {
+            if !client || background || (!slot.initialized && args.len() < 2) {
+                slot.value = a.clone()
+            } else if !slot.initialized { slot.value = b.clone() }
+            if client && !background {
+                if slot.value != a {
+                    let _ = vm.react.roots[root].work.deferred.insert(id)
+                    vm.react_schedule(root)?
+                } else { let _ = vm.react.roots[root].work.deferred.remove(id) }
+            }
+            slot.value.clone()
+        }
+        "React.useRef" => {
+            if !slot.initialized { slot.value = vm.react_ref(a) }
+            slot.value.clone()
+        }
+        "React.useId" => {
+            if !slot.initialized {
+                vm.react.serial += 1
+                slot.value = .Str("_${vm.react.prefix}r${vm.react.serial}_")
+            }
+            slot.value.clone()
+        }
+        "React.useMemo" | "React.useCallback" => {
+            if changed {
+                slot.deps = move b
+                slot.value = if name == "React.useMemo" { vm.call(a,.Undef,[])? } else { a }
+            }
+            slot.value.clone()
+        }
+        "React.useEffect" | "React.useLayoutEffect" => {
+            if changed && client {
+                slot.deps = move b
+                slot.pending = move a
+            }
+            Val.Undef
+        }
+        _ => fail Fault {msg:"Unsupported hook $name"}
+    }
+    if client {
+        slot.initialized = true
+        vm.react.roots[root].work.draft.hooks.push((id,move slot))
+    }
+    result
+}
+
+pub fn Machine.apply_state(mut vm: Machine,id:u64,action:Val)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if id >= vm.react.hooks.len() { fail Fault {msg:"Unknown setter"} }
+    let slot = vm.react.hooks[id].clone()
+    if !slot.live || vm.react.roots[slot.root].closed { return }
+    let root = slot.root
+    if vm.react.background && vm.react.active == root+1 {
+        fail Fault {msg:"State updates during concurrent render are unsupported"}
+    }
+    let pending = vm.react.roots[root].work.updates.lookup(id)
+    if vm.react.transition {
+        let before = pending ?? slot.value.clone()
+        let value = vm.next_state(slot,before,action)?
+        if value != before {
+            vm.react.roots[root].work.updates.insert(id,move value)
+            vm.react.roots[root].work.draft = ReactDraft {}
+            vm.react_schedule(root)?
+        }
+        return
+    }
+    let value = vm.next_state(slot,slot.value,action)?
+    if pending is .Some(previous) {
+        // A replacement supersedes the transition. A functional update is
+        // replayed on the low-priority value to retain its position in order.
+        let rebased = vm.next_state(slot,previous,action)?
+        if rebased == value { let _ = vm.react.roots[root].work.updates.remove(id) }
+        else { vm.react.roots[root].work.updates.insert(id,move rebased) }
+    }
+    if value != slot.value || pending.is_some() {
+        vm.react.hooks[id].value = move value
+        vm.update_root(root)?
+    }
+}
+
+priv fn Machine.next_state(mut vm: Machine,slot:Hook,before:Val,action:Val) -> Val
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if slot.kind == "React.useReducer" { vm.call(slot.reducer,.Undef,[before.clone(),action.clone()])? }
+    else if action.js_type() == "function" { vm.call(action,.Undef,[before.clone()])? }
+    else { action.clone() }
+}
+
+pub fn Machine.commit_hooks(mut vm: Machine,root:u64)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let generation = vm.react.roots[root].generation
+    for id in 0..vm.react.hooks.len() {
+        let h = vm.react.hooks[id].clone()
+        if h.root != root || !h.live { continue }
+        if h.generation != generation {
+            vm.react.hooks[id].live = false
+            let _ = vm.react.roots[root].slots.remove(h.key)
+            let _ = vm.react.roots[root].work.deferred.remove(id)
+            let _ = vm.react.roots[root].work.updates.remove(id)
+            let _ = vm.react.roots[root].work.indicators.remove(id)
+            let _ = vm.react.roots[root].actions.remove(id)
+        } else if h.pending is .Undef { continue }
+        vm.react.hooks[id].cleanup = .Undef
+        if h.cleanup.js_type() == "function" { let _ = vm.call(h.cleanup,.Undef,[])? }
+    }
+    for kind in ["React.useLayoutEffect","React.useEffect"] {
+        for id in 0..vm.react.hooks.len() {
+            let h = vm.react.hooks[id].clone()
+            if h.root != root || !h.live || h.kind != kind || h.pending is .Undef { continue }
+            vm.react.hooks[id].pending = .Undef
+            let cleanup = vm.call(h.pending,.Undef,[])?
+            vm.react.hooks[id].cleanup = move cleanup
+        }
+    }
+}

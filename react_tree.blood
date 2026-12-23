@@ -1,0 +1,231 @@
+namespace pulse
+
+priv struct Draw {
+    mode: str
+    html: str = ""
+    text: bool = false
+    // On first hydration, retain the existing direct children of each visited
+    // element. A mismatching branch is rebuilt without adopting unrelated nodes.
+    hydration: Map<u64,Vec<Val>> = Map.new()
+    offsets: Map<u64,u64> = Map.new()
+    nodes: Map<str,Val> = Map.new()
+    refs: Vec<DomRef> = []
+    portals: Vec<Val> = []
+}
+
+priv fn Draw.remember(mut draw: Draw, vm:Machine, parent:Val) {
+    if parent is .Obj(id) && vm.get_prop(parent,"childNodes") is .Obj(list) {
+        draw.hydration.insert(id,vm.heap[list].items.clone())
+    }
+}
+
+priv fn Draw.adopt(mut draw: Draw,vm:Machine,parent:Val,tag:str) -> Option<Val> {
+    let .Obj(id) = parent else { return .None }
+    let index = draw.offsets.lookup(id) ?? 0
+    let .Some(items) = draw.hydration.get_view(id) else { return .None }
+    let child = items.get_cloned(index)?
+    draw.offsets.insert(id,index+1)
+    if vm.get_prop(child,"localName") != .Str(std.text.ascii_lower_str(tag)) { return .None }
+    .Some(move child)
+}
+
+pub fn Machine.draw_component(mut vm: Machine,fnval:Val,props:Val,path:str,forward:bool) -> Val
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let previous = std.mem.replace(mut vm.react.component,path.clone())
+    let count = vm.react.cursor
+    vm.react.cursor = 0
+    defer {
+        vm.react.component = move previous
+        vm.react.cursor = count
+    }
+    let args: Vec<Val> = [props.clone()]
+    if forward { args.push(vm.get_prop(props,"ref")) }
+    vm.call(fnval,.Undef,args)?
+}
+
+priv fn Machine.draw_host(mut vm: Machine,mut draw:Draw,parent:Val,tag:str,props:Val,path:str,depth:u64)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let .Obj(i) = props else { fail Fault {msg:"Invalid JSX props"} }
+    if !html_name(tag) { fail Fault {msg:"Invalid element name"} }
+    let children = vm.get_prop(props,"children")
+    if !(vm.get_prop(props,"dangerouslySetInnerHTML") is .Undef | .Null) {
+        fail Fault {msg:"Raw HTML injection is unsupported. Pass JSX children instead."}
+    }
+    draw.html.push("<$tag")
+    draw.text = false
+    for (attr,value) in vm.heap[i].fields.entries() {
+        let before = draw.html.len()
+        vm.html_attr(attr,value,mut draw.html)?
+        if draw.mode != "pulse" && value is .Bool(true) && draw.html.len() > before && !draw.html.ends_with("\"") {
+            draw.html.push("=\"\"")
+        }
+    }
+    if void_element(tag) && draw.mode != "pulse" { draw.html.push("/") }
+    draw.html.push(">")
+    if !void_element(tag) {
+        vm.draw(mut draw,parent,children,path,depth+1)?
+        draw.html.push("</$tag>")
+        draw.text = false
+    }
+}
+
+priv fn Machine.draw(mut vm: Machine,mut draw:Draw,parent:Val,value:Val,path:str,depth:u64)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if depth > 128 { fail Fault {msg:"Cyclic or deeply nested JSX children"} }
+    if value is .Undef | .Null | .Bool(_) { return }
+    if value is .Str(_) | .Num(_) {
+        let text = vm.display(value)
+        if text.is_empty() { return }
+        if draw.text && draw.mode == "string" { draw.html.push("<!-- -->") }
+        draw.html.push(html_escape(text))
+        draw.text = true
+        return
+    }
+    let .Obj(i) = value else { fail Fault {msg:"Invalid React child"} }
+    let tag = vm.heap[i].tag.clone()
+    if tag == "array" {
+        let items = vm.heap[i].items.clone()
+        for j in 0..items.len() {
+            let key = vm.get_prop(items[j],"key")
+            let part = if key is .Str(s) { "k${s.len()}:$s" } else { "i$j" }
+            vm.draw(mut draw,parent,items[j],"$path/$part",depth+1)?
+        }
+        return
+    }
+    if tag == "portal" { fail Fault {msg:"Portals require a DOM root"} }
+    if tag != "jsx" { fail Fault {msg:"Expected an element, text, number, or array. Await asynchronous data before rendering."} }
+    let component = vm.get_prop(value,"type")
+    let props = vm.get_prop(value,"props")
+    let children = vm.get_prop(props,"children")
+    let route = if vm.get_prop(value,"key") is .Str(key) { "$path/#${key.len()}:$key" } else { path.clone() }
+    if component is .Str(name) {
+        vm.draw_host(mut draw,parent,name,props,"$route/$name",depth)?
+        return
+    }
+    if component == .Native("React.Suspense") {
+        let bytes = draw.html.len()
+        let was_text = draw.text
+        let serial = vm.react.serial
+        if (try vm.draw(mut draw,parent,children,"$route/content",depth+1)) is .Err(e) {
+            if e.kind != "react_suspend" { fail e }
+            draw.html = draw.html[..bytes].clone()
+            draw.text = was_text
+            vm.react.serial = serial
+            let fallback = vm.get_prop(props,"fallback")
+            vm.draw(mut draw,parent,fallback,"$route/fallback",depth+1)?
+        }
+        return
+    }
+    if component is .Native(n) && (n is "React.Fragment" | "React.StrictMode") {
+        vm.draw(mut draw,parent,children,"$route/f",depth+1)?
+        return
+    }
+    if component is .Obj(ctx) && vm.heap[ctx].tag == "context" {
+        let previous = vm.get_prop(component,"current")
+        let current = vm.get_prop(props,"value")
+        vm.heap[ctx].fields.insert("current",move current)
+        defer { vm.heap[ctx].fields.insert("current",move previous) }
+        vm.draw(mut draw,parent,children,"$route/context",depth+1)?
+        return
+    }
+    if component is .Obj(c) && vm.heap[c].tag == "consumer" {
+        let current = vm.get_prop(vm.heap[c].items[0],"current")
+        let content = vm.call(children,.Undef,[move current])?
+        vm.draw(mut draw,parent,content,"$route/consumer",depth+1)?
+        return
+    }
+    let forward = component is .Obj(f) && vm.heap[f].tag == "forward"
+    let func = if forward && component is .Obj(j) { vm.heap[j].items[0].clone() } else { component }
+    let .Func(id) = func else { fail Fault {msg:"Invalid React component type"} }
+    let location = "$route/c$id"
+    let output = vm.draw_component(func,props,location,forward)?
+    vm.draw(mut draw,parent,output,location,depth+1)?
+}
+
+pub fn Machine.server_markup(mut vm: Machine,value:Val,mode:str,prefix:str) -> str
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let active = vm.react.active
+    let serial = vm.react.serial
+    let prior = std.mem.replace(mut vm.react.prefix,prefix.clone())
+    vm.react.active = 0
+    vm.react.serial = 0
+    defer {
+        vm.react.active = active
+        vm.react.serial = serial
+        vm.react.prefix = move prior
+    }
+    let draw = Draw {mode:mode.clone()}
+    vm.draw(mut draw,.Null,value,"",0)?
+    draw.html
+}
+
+priv fn Machine.assign_ref(mut vm: Machine,ref:Val,node:Val)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if ref.js_type() == "function" { let _ = vm.call(ref,.Undef,[node.clone()])? }
+    else { vm.set_prop(ref,"current",node.clone())? }
+}
+
+// Every component has completed before this pass mutates the DOM. Reuse keyed
+// nodes and hydrated children, then attach refs and run effects after placement.
+pub fn Machine.commit_tree(mut vm: Machine,id:u64,ops:Vec<HostOp>)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let container = vm.react.roots[id].container.clone()
+    let draw = Draw {mode:"client"}
+    if vm.react.roots[id].hydrate {
+        draw.remember(vm,container)
+        vm.react.roots[id].hydrate = false
+    }
+    vm.dom_clear(container)?
+    let portals = std.mem.take(mut vm.react.roots[id].portals)
+    for target in portals { vm.dom_clear(target)? }
+    let nodes: Vec<Val> = [move container]
+    for op in ops {
+        if op.tag == "#portal" {
+            if !draw.portals.contains(op.value) {
+                vm.dom_clear(op.value)?
+                draw.portals.push(op.value.clone())
+            }
+            nodes.push(op.value.clone())
+            continue
+        }
+        let parent = nodes[op.parent]
+        let previous = vm.react.roots[id].nodes.lookup(op.path)
+        let found = previous ?? (draw.adopt(vm,parent,op.tag) ?? .Null)
+        let node = if op.tag == "#text" {
+            if found is .Obj(_) {
+                vm.set_prop(found,"nodeValue",op.value.clone())?
+                found
+            } else { vm.dom_text(vm.display(op.value)) }
+        } else {
+            let element = if found is .Obj(_) {
+                if draw.hydration.len() > 0 { draw.remember(vm,found) }
+                vm.dom_reset(found)?
+                found
+            } else { vm.dom_element(op.tag)? }
+            vm.dom_props(element,op.value)?
+            let target = vm.get_prop(op.value,"ref")
+            if !(target is .Null | .Undef) { draw.refs.push(DomRef {target,node:element.clone()}) }
+            element
+        }
+        draw.nodes.insert(op.path.clone(),node.clone())
+        vm.dom_append(parent,node)?
+        nodes.push(move node)
+    }
+    let old = std.mem.take(mut vm.react.roots[id].refs)
+    for ref in old {
+        let kept = for next in draw.refs {
+            if next.target == ref.target && next.node == ref.node { break true }
+        } else { false }
+        if !kept { vm.assign_ref(ref.target,.Null)? }
+    }
+    for ref in draw.refs {
+        let kept = for prior in old {
+            if prior.target == ref.target && prior.node == ref.node { break true }
+        } else { false }
+        if !kept { vm.assign_ref(ref.target,ref.node)? }
+    }
+    vm.react.roots[id].nodes = move draw.nodes
+    vm.react.roots[id].refs = move draw.refs
+    vm.react.roots[id].portals = move draw.portals
+    vm.commit_hooks(id)?
+}

@@ -1,0 +1,54 @@
+namespace pulse
+
+// Built-ins resolve identically in direct execution, bundles and native apps.
+pub fn compat_name(spec: str) -> str {
+    match spec {
+        "react" | "react-dom/test-utils" => return "React"
+        "react-dom" => return "ReactDOM"
+        "react-dom/server" => return "ReactServer"
+        "react-dom/client" => return "ReactClient"
+        "react/jsx-runtime" | "react/jsx-dev-runtime" => return "JSXRuntime"
+        _ => {}
+    }
+    let name = if spec.starts_with("node:") { spec[5..].clone() } else { spec.clone() }
+    match name {
+        "stream" | "stream/promises" | "path" | "path/posix" | "fs" | "fs/promises" | "process" | "events" | "buffer" |
+        "worker_threads" | "module" | "perf_hooks" | "util" | "os" | "url" | "querystring" | "string_decoder" | "http" | "timers" | "timers/promises" | "console" => name.replace("/",".")
+        "assert" | "assert/strict" => "assert"
+        _ => ""
+    }
+}
+
+pub fn Machine.compat_import(vm: Machine, value: Val) -> Val fails { Fault } {
+    let spec = vm.display(value)
+    let module = compat_name(spec)
+    if module == "" { fail Fault {msg:"Unsupported built-in module '$spec'"} }
+    if module == "process" { return vm.variable(0,"process")? }
+    .Native(move module)
+}
+
+pub fn compat_prop(target: Val,key: str) -> Option<Val> {
+    let .Native(base) = target else { return .None }
+    if key == "default" { return .Some(target.clone()) }
+    if base == "JSXRuntime" && key == "Fragment" { return .Some(.Native("React.Fragment")) }
+    if base == "perf_hooks" && key == "performance" { return .Some(.Native("performance")) }
+    if base == "assert" && key == "strict" { return .Some(.Native("assert")) }
+    if base == "timers" && key != "promises" { return .Some(.Native(key.clone())) }
+    .None
+}
+
+pub fn Machine.init_compat(mut vm: Machine,file:str) needs {std.sys.Fs} {
+    let path = std.sys.Fs.resolve(file) ?? file.clone()
+    vm.bind(0,"__filename",.Str(path.clone()))
+    vm.bind(0,"__dirname",.Str(std.path.parent(path) ?? "."))
+    vm.bind(0,"global",vm.dom.window.clone())
+    vm.bind(0,"globalThis",vm.dom.window.clone())
+    vm.bind(0,"URL",.Native("url.URL"))
+    vm.bind(0,"URLSearchParams",.Native("url.URLSearchParams"))
+    vm.bind(0,"atob",.Native("buffer.atob"))
+    vm.bind(0,"btoa",.Native("buffer.btoa"))
+    vm.bind(0,"performance",.Native("performance"))
+    vm.bind(0,"Buffer",.Native("Buffer"))
+    vm.bind(0,"React",.Native("React"))
+    vm.bind(0,"ReactDOM",.Native("ReactDOM"))
+}

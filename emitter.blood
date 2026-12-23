@@ -1,0 +1,429 @@
+namespace pulse
+
+// The same writer produces readable and compact output. Parenthesizing operator
+// expressions keeps the parser's precedence intact, even for mixed ?? and ||.
+priv struct JsWriter {
+    out: str = ""
+    indent: u64 = 0
+    compact: bool
+    cjs_refs: Map<str, str> = Map.new()
+}
+
+priv fn JsWriter.line(mut w: JsWriter) {
+    if w.compact { return }
+    w.out.push("\n")
+    for _ in 0..w.indent { w.out.push("  ") }
+}
+
+priv fn JsWriter.space(mut w: JsWriter) {
+    if !w.compact { w.out.push(" ") }
+}
+
+priv fn JsWriter.separator(mut w: JsWriter) {
+    w.out.push(",")
+    w.space()
+}
+
+priv fn JsWriter.list(mut w: JsWriter, nodes: Vec<Js>, start: u64, end: u64) {
+    for i in start..end {
+        if i > start { w.separator() }
+        w.expr(nodes[i])
+    }
+}
+
+priv fn JsWriter.bind(mut w: JsWriter, node: Js) {
+    w.out.push(node.text)
+    if !node.children.is_empty() {
+        w.space()
+        w.out.push("=")
+        w.space()
+        w.expr(node.children[0])
+    }
+}
+
+priv fn JsWriter.function(mut w: JsWriter, name: str, node: Js) {
+    if node.declaration == "async" { w.out.push("async ") }
+    if !node.arrow { w.out.push("function") }
+    if !name.is_empty() { w.out.push(" $name") }
+    w.out.push("(")
+    let last = node.children.len() - 1
+    w.list(node.children, 0, last)
+    w.out.push(")")
+    if node.arrow { w.out.push("=>") }
+    w.space()
+    w.block(node.children[last])
+}
+
+priv fn JsWriter.expr(mut w: JsWriter, node: Js) {
+    let c = node.children
+    match node.kind {
+        "num" | "id" => w.out.push(node.text)
+        "str" => w.out.push(std.json.encode(node.text))
+        "array" => {
+            w.out.push("[")
+            w.list(c, 0, c.len())
+            w.out.push("]")
+        }
+        "object" => {
+            w.out.push("({")
+            w.list(c, 0, c.len())
+            w.out.push("})")
+        }
+        "pair" => {
+            w.out.push(std.json.encode(node.text))
+            w.out.push(":")
+            w.space()
+            w.expr(c[0])
+        }
+        "omit" => {
+            // Keep object rest portable without introducing a Pulse-specific helper.
+            w.out.push("(function(obj){let out={};for(let k of Object.keys(obj)){if(![")
+            w.list(c,0,c.len())
+            w.out.push("].includes(k)){out[k]=obj[k]}}return out})(")
+            w.out.push(node.text)
+            w.out.push(")")
+        }
+        "spread" => {
+            w.out.push("...")
+            w.expr(c[0])
+        }
+        "param" => {
+            if node.declaration == "rest" { w.out.push("...") }
+            w.bind(node)
+        }
+        "fn" => {
+            w.out.push("(")
+            w.function(node.text, node)
+            w.out.push(")")
+        }
+        "get" | "optget" => {
+            w.expr(c[0])
+            if node.kind == "optget" { w.out.push("?.") }
+            w.out.push("[")
+            w.expr(c[1])
+            w.out.push("]")
+        }
+        "call" | "new" => {
+            if cjs_call(node) && c.len() == 2 {
+                if w.cjs_refs.lookup(c[1].text) is .Some(expr) {
+                    w.out.push(expr)
+                    return
+                }
+            }
+            if node.kind == "new" { w.out.push("new ") }
+            w.expr(c[0])
+            w.out.push("(")
+            w.list(c, 1, c.len())
+            w.out.push(")")
+        }
+        "bin" | "assign" => {
+            w.out.push("(")
+            w.expr(c[0])
+            let keyword = node.text == "in" || node.text == "instanceof"
+            if keyword { w.out.push(" ") } else { w.space() }
+            w.out.push(node.text)
+            if keyword { w.out.push(" ") } else { w.space() }
+            w.expr(c[1])
+            w.out.push(")")
+        }
+        "unary" => {
+            w.out.push("(")
+            w.out.push("${node.text} ")
+            w.expr(c[0])
+            w.out.push(")")
+        }
+        "post" => {
+            w.out.push("(")
+            w.expr(c[0])
+            w.out.push(node.text)
+            w.out.push(")")
+        }
+        "cond" => {
+            w.out.push("(")
+            w.expr(c[0])
+            w.out.push("?")
+            w.expr(c[1])
+            w.out.push(":")
+            w.expr(c[2])
+            w.out.push(")")
+        }
+        "expr" => w.expr(c[0])
+        "empty" => {}
+        _ => w.out.push("undefined")
+    }
+}
+
+priv fn JsWriter.block(mut w: JsWriter, node: Js) {
+    w.out.push("{")
+    w.indent += 1
+    if node.kind == "block" {
+        for child in node.children {
+            w.line()
+            w.stmt(child)
+        }
+    } else {
+        w.line()
+        w.stmt(node)
+    }
+    w.indent -= 1
+    w.line()
+    w.out.push("}")
+}
+
+priv fn JsWriter.variables(mut w: JsWriter, node: Js) {
+    w.out.push("${node.declaration} ")
+    if node.kind == "seq" {
+        for i in 0..node.children.len() {
+            if i > 0 { w.separator() }
+            w.bind(node.children[i])
+        }
+    } else {
+        w.bind(node)
+    }
+}
+
+priv fn JsWriter.stmt(mut w: JsWriter, node: Js) {
+    let c = node.children
+    match node.kind {
+        "empty" => w.out.push(";")
+        "block" => w.block(node)
+        "expr" => {
+            w.expr(c[0])
+            w.out.push(";")
+        }
+        "seq" | "var" => {
+            w.variables(node)
+            w.out.push(";")
+        }
+        "decl" => w.function(node.text, c[0])
+        "return" | "throw" | "continue" | "break" => {
+            w.out.push(node.kind)
+            if !c.is_empty() {
+                w.out.push(" ")
+                w.expr(c[0])
+            }
+            w.out.push(";")
+        }
+        "try" => {
+            w.out.push("try")
+            w.block(c[0])
+            if c[1].kind != "empty" {
+                w.out.push("catch")
+                if !node.text.is_empty() { w.out.push("(${node.text})") }
+                w.block(c[1])
+            }
+            if c[2].kind != "empty" {
+                w.out.push("finally")
+                w.block(c[2])
+            }
+        }
+        "if" | "while" => {
+            w.out.push(node.kind)
+            w.out.push("(")
+            w.expr(c[0])
+            w.out.push(")")
+            w.block(c[1])
+            if c.len() == 3 {
+                w.out.push("else")
+                w.block(c[2])
+            }
+        }
+        "for" => {
+            w.out.push("for(")
+            if c[0].kind == "var" || c[0].kind == "seq" { w.variables(c[0]) } else { w.expr(c[0]) }
+            w.out.push(";")
+            w.expr(c[1])
+            w.out.push(";")
+            w.expr(c[2])
+            w.out.push(")")
+            w.block(c[3])
+        }
+        "of" => {
+            w.out.push("for(${node.declaration} ${node.text} of ")
+            w.expr(c[0])
+            w.out.push(")")
+            w.block(c[1])
+        }
+        _ => {}
+    }
+}
+
+// Arguments are evaluated in the outer scope. This allows, for instance,
+// 'import {test} from "pulse:test"' without initializing test from itself.
+priv fn import_value(module: LinkedModule, spec: str, name: str, prefix: str) -> str {
+    let key = std.json.encode(name)
+    if module.links.lookup(spec) is .Some(id) {
+        if module.common_imports.contains(spec) {
+            if name == "*" || name == "default" { return "$prefix$id()" }
+            return "$prefix$id()[$key]"
+        }
+        if name == "*" { return "$prefix$id" }
+        return "$prefix$id[$key]"
+    }
+    if !compat_name(spec).is_empty() {
+        let base = "Pulse.require(${std.json.encode(spec)})"
+        if name is "*" | "default" { return base }
+        return "$base[$key]"
+    }
+    let base = match spec {
+        "pulse" => "Pulse"
+        "bun" => "Bun"
+        "node:assert" | "node:assert/strict" => "assert"
+        _ => {
+            if name == "default" { return "test" }
+            if name == "*" { return "{test:test,it:it,describe:describe,expect:expect}" }
+            return name.clone()
+        }
+    }
+    if name == "*" || name == "default" { return base }
+    "$base[$key]"
+}
+
+priv fn JsWriter.module(mut w: JsWriter, m: LinkedModule, id: u64, prefix: str) {
+    let args: Vec<str> = []
+    let names: Vec<str> = []
+    let exports = Map.new<str, str>()
+    let sep = if w.compact { "," } else { ", " }
+    // CommonJS modules expose a cached exports object. Keep loading lazy so
+    // nested require calls preserve their side effects and module identity.
+    let cache = "${prefix}cache$id"
+    if m.common {
+        w.line()
+        w.out.push("let $cache;")
+        w.line()
+        w.out.push("function $prefix$id(){")
+        w.indent += 1
+        w.line()
+        w.out.push("if($cache)return ${cache}.exports;")
+        w.line()
+        w.out.push("$cache={exports:{}};")
+        names.push("module")
+        names.push("exports")
+        args.push(cache.clone())
+        args.push("${cache}.exports")
+    }
+    if m.paths {
+        names.push("__filename")
+        names.push("__dirname")
+        args.push(std.json.encode(m.path))
+        args.push(std.json.encode(std.path.parent(m.path) ?? "."))
+    }
+    w.cjs_refs.clear()
+    for (spec, access) in m.cjs_refs.entries() {
+        if access.is_empty() {
+            let alias = "${prefix}builtin${names.len()}"
+            names.push(alias.clone())
+            args.push(import_value(m, spec, "*", prefix))
+            w.cjs_refs.insert(spec.clone(), move alias)
+        } else {
+            w.cjs_refs.insert(spec.clone(), "$prefix$access")
+        }
+    }
+    for node in m.root.children {
+        if node.kind != "import" { continue }
+        if node.children.is_empty() && m.common_imports.contains(node.text) {
+            w.line()
+            w.out.push(import_value(m, node.text, "*", prefix))
+            w.out.push(";")
+        }
+        for binding in node.children {
+            names.push(binding.children[0].text.clone())
+            args.push(import_value(m, node.text, binding.text, prefix))
+        }
+    }
+    w.line()
+    if !m.common {
+        w.out.push("let $prefix$id")
+        w.space()
+        w.out.push("=")
+        w.space()
+    }
+    if !m.common && contains_await(m.root) { w.out.push("await (async function(") } else { w.out.push("(function(") }
+    w.out.push(std.text.join(names, sep))
+    w.out.push("){")
+    w.indent += 1
+    for node in m.root.children {
+        match node.kind {
+            "import" => {}
+            "exports" => {
+                for binding in node.children {
+                    exports.insert(binding.text.clone(), binding.children[0].text.clone())
+                }
+            }
+            "export" => {
+                let item = node.children[0]
+                w.line()
+                w.stmt(item)
+                if item.kind == "seq" {
+                    for v in item.children { exports.insert(v.text.clone(), v.text.clone()) }
+                } else {
+                    exports.insert(item.text.clone(), item.text.clone())
+                }
+            }
+            "default" => {
+                let value = node.children[0]
+                if value.kind == "fn" && !value.text.is_empty() {
+                    exports.insert("default", value.text.clone())
+                    w.line()
+                    w.function(value.text, value)
+                    continue
+                }
+                let local = "${prefix}default"
+                exports.insert("default", local.clone())
+                w.line()
+                w.out.push("let $local=")
+                w.expr(node.children[0])
+                w.out.push(";")
+            }
+            _ => {
+                w.line()
+                w.stmt(node)
+            }
+        }
+    }
+    if exports.len() > 0 {
+        w.line()
+        w.out.push("return {")
+        let keys = exports.keys_view()
+        for i in 0..keys.len() {
+            if i > 0 { w.separator() }
+            w.out.push(std.json.encode(keys[i]))
+            w.out.push(":")
+            w.space()
+            w.out.push(exports.get(keys[i]) ?? "undefined")
+        }
+        w.out.push("};")
+    }
+    w.indent -= 1
+    w.line()
+    w.out.push("})(")
+    w.out.push(std.text.join(args, sep))
+    w.out.push(");")
+    if m.common {
+        w.line()
+        w.out.push("return ${cache}.exports;")
+        w.indent -= 1
+        w.line()
+        w.out.push("}")
+    }
+}
+
+priv fn emit_bundle(order: Vec<LinkedModule>, prefix: str, minify: bool) -> str {
+    let writer = JsWriter { compact: minify }
+    let async_bundle = for m in order { if contains_await(m.root) { break true } } else { false }
+    if async_bundle { writer.out.push("await (async function(){") } else { writer.out.push("(function(){") }
+
+    writer.indent = 1
+    for i in 0..order.len() {
+        writer.module(order[i], i, prefix)
+        if i + 1 == order.len() && order[i].common {
+            writer.line()
+            writer.out.push("$prefix$i();")
+        }
+    }
+    writer.indent = 0
+    writer.line()
+    writer.out.push("})();")
+    if !minify { writer.out.push("\n") }
+    writer.out
+}

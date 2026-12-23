@@ -1,0 +1,89 @@
+namespace pulse
+
+test "bundle imports, aliases and shared dependencies once" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.write_text("src/math.ts", "export function twice(x: number) { return x * 2; } export default 21;")?
+        std.sys.write_text("src/lib.ts", "import n, {twice} from './math.js'; const result = twice(n); export { result as answer };")?
+        let source = "import {answer as n} from './src/lib'; import * as m from './src/math.ts'; let __pulse_0 = 1; console.log(n, m.twice(__pulse_0));"
+        let result = load_program("index.ts", source, false)
+        assert result.is_ok()
+        if result is .Ok(bundle) {
+            assert bundle.files.len() == 3
+            assert bundle.code.contains("let __pulse__0")
+            assert bundle.code.contains("function twice")
+            assert !bundle.code.contains("import ")
+            assert parse_js(bundle.code).is_ok()
+        }
+    }
+}
+
+test "bundle scoped packages with package exports and symlinks" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("node_modules/@org")?
+        std.sys.Fs.make_dir_all("pkg/lib")?
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.Fs.symlink("../../pkg", "node_modules/@org/lib")?
+        std.sys.write_text("pkg/package.json", "{\"exports\":{\".\":{\"import\":\"./lib/code.js\"}}}")?
+        std.sys.write_text("pkg/lib/code.js", "export default 8;")?
+        std.sys.Fs.make_dir_all("node_modules/extra")?
+        std.sys.write_text("node_modules/extra/package.json", "{\"main\":\"entry.mjs\"}")?
+        std.sys.write_text("node_modules/extra/entry.mjs", "export const count = 9;")?
+        let src = "import n from '@org/lib'; import {count} from 'extra'; console.log(n + count);"
+        let result = load_program("src/main.js", src, true)
+        assert result.is_ok()
+        if result is .Ok(bundle) {
+            assert bundle.files.len() == 3
+            assert !bundle.code.contains("\n")
+            assert parse_js(bundle.code).is_ok()
+        }
+    }
+}
+
+test "module errors distinguish cycles, bad exports, and missing modules" {
+    provide { std.sys.MemFs } {
+        let main = "import {q} from './dep';"
+        std.sys.write_text("main.ts", main)?
+        assert load_program("main.ts", main, false).is_err()
+        std.sys.write_text("dep.js", "export const z = 1;")?
+        let missing = load_program("main.ts", main, false)
+        assert missing.is_err()
+        if missing is .Err(message) { assert message.contains("does not export") }
+        std.sys.write_text("dep.js", "import './main.ts';")?
+        let cycle = load_program("main.ts", main, false)
+        assert cycle.is_err()
+        if cycle is .Err(message) { assert message.contains("Circular") }
+    }
+}
+
+test "emitter preserves control flow and builtin aliases" {
+    provide { std.sys.MemFs } {
+        let input = """
+        import { test as check, expect } from 'pulse:test';
+        import assert from 'node:assert/strict';
+        import { file } from 'pulse';
+        function sum(numbers, initial = 0) {
+          let n = initial;
+          for (const i of numbers) { if (i < 0) continue; n += i; }
+          for (let j = 0; j < 2; j++) n += j;
+          while (n < 0) n++;
+          return n;
+        }
+        check('sum', () => {
+          const options = { value: 1, list: [1, 2, 3] };
+          const count = options?.value ?? 0;
+          assert.equal(sum(options.list), count ? 7 : 0);
+          expect(true).toBe(true);
+        });
+        """
+        for compact in [false, true] {
+            let result = load_program("test.ts", input, compact)
+            assert result.is_ok()
+            if result is .Ok(output) {
+                assert output.code.contains("Pulse[")
+                let parsed = parse_js(output.code)
+                assert parsed.is_ok()
+            }
+        }
+    }
+}

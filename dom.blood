@@ -1,0 +1,654 @@
+namespace pulse
+
+// An index in the node pool represents identity even when an element moves.
+// Tree edges are kept out of JS object fields to avoid exposing internal state.
+pub struct DomState {
+    vw:f64 = 1024.0
+    vh:f64 = 768.0
+    external_css:str = ""
+    sheets:Map<u64,str> = Map.new()
+    nodes: Vec<DomNode> = []
+    ids: Map<u64,u64> = Map.new()
+    document: Val = .Null
+    window: Val = .Null
+}
+
+pub struct DomNode {
+    value: Val
+    tag: str
+    parent: Option<u64> = .None
+    children: Vec<u64> = []
+    text: str = ""
+    attrs: Map<str,Val> = Map.new()
+    listeners: Vec<DomListener> = []
+    style: Val = .Null
+    classes: Val = .Null
+    all: Val = .Null
+    elements: Val = .Null
+}
+
+pub struct DomListener {
+    kind: str
+    callback: Val
+    once: bool
+}
+
+priv fn dom_id(vm: Machine, value: Val) -> Option<u64> {
+    if value is .Obj(index) { return vm.dom.ids.lookup(index) }
+    .None
+}
+
+pub fn Machine.dom_is_node(vm: Machine, target: Val) -> bool { dom_id(vm,target).is_some() }
+
+priv fn node_id(vm: Machine, value: Val) -> u64 fails { Fault } {
+    dom_id(vm,value) ?? fail Fault { msg: "Expected a DOM node" }
+}
+
+priv fn Machine.dom_create(mut vm: Machine, tag: str, text: str) -> u64 {
+    let id = vm.dom.nodes.len()
+    let cell = vm.alloc(Cell { tag: "dom" })
+    if cell is .Obj(index) { vm.dom.ids.insert(index,id) }
+    let node = DomNode { value: cell.clone(), tag: tag.clone(), text: text.clone() }
+    if tag != "#text" && tag != "#window" {
+        node.all = vm.array([])
+        node.elements = vm.array([])
+    }
+    if !tag.starts_with("#") {
+        node.style = vm.alloc(Cell {})
+        let classes = Cell { tag: "classList", items: [move cell] }
+        for method in ["add","remove","toggle","contains"] {
+            classes.fields.insert(method.clone(),.Native("DOM.classList.$method"))
+        }
+        node.classes = vm.alloc(move classes)
+    }
+    vm.dom.nodes.push(move node)
+    id
+}
+
+priv fn Machine.dom_sync(mut vm: Machine, id: u64) {
+    let all: Vec<Val> = []
+    let elements: Vec<Val> = []
+    for child in vm.dom.nodes[id].children {
+        let node = vm.dom.nodes[child]
+        all.push(node.value.clone())
+        if !node.tag.starts_with("#") { elements.push(node.value.clone()) }
+    }
+    if vm.dom.nodes[id].all is .Obj(i) { vm.heap[i].items = move all }
+    if vm.dom.nodes[id].elements is .Obj(i) { vm.heap[i].items = move elements }
+}
+
+priv fn Machine.dom_link(mut vm: Machine, parent: u64, child: u64) {
+    vm.dom.nodes[child].parent = .Some(parent)
+    vm.dom.nodes[parent].children.push(child)
+    vm.dom_sync(parent)
+}
+
+pub fn Machine.init_dom(mut vm: Machine) {
+    let win = vm.dom_create("#window","")
+    let doc = vm.dom_create("#document","")
+    let html = vm.dom_create("html","")
+    let head = vm.dom_create("head","")
+    let body = vm.dom_create("body","")
+    vm.dom_link(doc,html)
+    vm.dom_link(html,head)
+    vm.dom_link(html,body)
+    vm.dom.document = vm.dom.nodes[doc].value.clone()
+    vm.dom.window = vm.dom.nodes[win].value.clone()
+    let window = vm.dom.window.clone()
+    let document = vm.dom.document.clone()
+    vm.bind(0,"document",document.clone())
+    vm.bind(0,"window",window.clone())
+    vm.bind(0,"self",window.clone())
+    vm.bind(0,"requestAnimationFrame",.Native("requestAnimationFrame"))
+    vm.bind(0,"cancelAnimationFrame",.Native("clearTimeout"))
+    vm.bind(0,"getComputedStyle",.Native("DOM.getComputedStyle"))
+    if document is .Obj(i) {
+        vm.heap[i].fields.insert("body",vm.dom.nodes[body].value.clone())
+        vm.heap[i].fields.insert("head",vm.dom.nodes[head].value.clone())
+        vm.heap[i].fields.insert("documentElement",vm.dom.nodes[html].value.clone())
+        vm.heap[i].fields.insert("title",.Str(""))
+        vm.heap[i].fields.insert("readyState",.Str("complete"))
+        vm.heap[i].fields.insert("defaultView",window.clone())
+    }
+    for name in ["Event","MouseEvent","CustomEvent"] { vm.bind(0,name,.Native("DOM.Event")) }
+}
+
+pub fn Machine.dom_element(mut vm: Machine, tag: str) -> Val fails { Fault } {
+    if !html_name(tag) { fail Fault { msg: "Invalid element name '$tag'" } }
+    let id = vm.dom_create(std.text.ascii_lower_str(tag),"")
+    vm.dom.nodes[id].value.clone()
+}
+
+pub fn Machine.dom_text(mut vm: Machine, text: str) -> Val {
+    let id = vm.dom_create("#text",text)
+    vm.dom.nodes[id].value.clone()
+}
+
+priv fn Machine.dom_detach(mut vm: Machine, id: u64) {
+    let .Some(parent) = vm.dom.nodes[id].parent else { return }
+    for j in 0..vm.dom.nodes[parent].children.len() {
+        if vm.dom.nodes[parent].children[j] == id {
+            let _ = vm.dom.nodes[parent].children.try_remove(j)
+            break
+        }
+    }
+    vm.dom.nodes[id].parent = .None
+    vm.dom_sync(parent)
+}
+
+priv fn dom_contains(vm: Machine, parent: u64, child: u64) -> bool {
+    let id = child
+    loop {
+        if id == parent { return true }
+        let .Some(next) = vm.dom.nodes[id].parent else { return false }
+        id = next
+    }
+}
+
+pub fn Machine.dom_append(mut vm: Machine, parent: Val, child: Val) fails { Fault } {
+    let p = node_id(vm,parent)?
+    let c = node_id(vm,child)?
+    if vm.dom.nodes[p].tag == "#text" || dom_contains(vm,c,p) { fail Fault { msg: "Invalid DOM hierarchy" } }
+    if vm.dom.nodes[c].tag == "#fragment" {
+        let nested = vm.dom.nodes[c].children.clone()
+        for j in nested { vm.dom_detach(j); vm.dom_link(p,j) }
+        return
+    }
+    vm.dom_detach(c)
+    vm.dom_link(p,c)
+}
+
+pub fn Machine.dom_clear(mut vm: Machine, parent: Val) fails { Fault } {
+    let id = node_id(vm,parent)?
+    let children = vm.dom.nodes[id].children.clone()
+    for c in children { vm.dom.nodes[c].parent = .None }
+    vm.dom.nodes[id].children.clear()
+    vm.dom.nodes[id].text = ""
+    vm.dom_sync(id)
+}
+
+pub fn Machine.dom_reset(mut vm: Machine, target: Val) fails { Fault } {
+    let id = node_id(vm,target)?
+    vm.dom_clear(target)?
+    vm.dom.nodes[id].attrs = Map.new()
+    if vm.dom.nodes[id].style is .Obj(i) { vm.heap[i].fields = Map.new() }
+    if target is .Obj(i) { vm.heap[i].fields = Map.new() }
+}
+
+priv fn dom_attr_name(key: str) -> str {
+    match key { "className" => "class", "htmlFor" => "for", _ => key.clone() }
+}
+
+priv fn dom_attribute(vm: Machine, id: u64, key: str) -> Val {
+    let node = vm.dom.nodes[id]
+    if key == "style" && node.style is .Obj(i) && vm.heap[i].fields.len() > 0 {
+        return .Str(vm.css_text(node.style))
+    }
+    node.attrs.lookup(key) ?? .Null
+}
+
+priv fn Machine.dom_attr(mut vm: Machine, id: u64, key: str, value: Val) fails { Fault } {
+    let name = dom_attr_name(key)
+    if !html_name(name) { fail Fault { msg: "Invalid DOM attribute '$name'" } }
+    if name == "style" && vm.dom.nodes[id].style is .Obj(i) {
+        vm.heap[i].fields = Map.new()
+        if value is .Obj(j) {
+            vm.heap[i].fields = vm.heap[j].fields.clone()
+            return
+        }
+    }
+    if value is .Null | .Undef || (value == .Bool(false) && !name.starts_with("aria-") && !name.starts_with("data-")) {
+        let _ = vm.dom.nodes[id].attrs.shift_remove(name)
+        return
+    }
+    vm.dom.nodes[id].attrs.insert(move name,value.clone())
+}
+
+pub fn Machine.dom_props(mut vm: Machine, target: Val, props: Val) fails { Fault } {
+    let id = node_id(vm,target)?
+    let .Obj(index) = props else { return }
+    let data = vm.heap[index].fields.clone()
+    for key in data.keys_view() {
+        if key is "key" | "ref" | "children" { continue }
+        let value = data.lookup(key) ?? .Undef
+        if key.starts_with("on") && value is .Func(_) | .Native(_) {
+            vm.set_prop(target,std.text.ascii_lower_str(key),move value)?
+        } else { vm.dom_attr(id,key,value)? }
+    }
+}
+
+priv fn dom_serialize(vm: Machine, id: u64, outer: bool, plain: bool, mut out: str, depth: u64) {
+    if depth > 192 { return }
+    let node = vm.dom.nodes[id]
+    if node.tag == "#text" {
+        if plain { out.push(node.text) } else { out.push(html_escape(node.text)) }
+        return
+    }
+    let wrap = outer && !plain && !node.tag.starts_with("#")
+    if wrap {
+        out.push("<${node.tag}")
+        for key in node.attrs.keys_view() {
+            if (try vm.html_attr(key,dom_attribute(vm,id,key),mut out)) is .Err { continue }
+        }
+        if !node.attrs.contains("style") {
+            if (try vm.html_attr("style",dom_attribute(vm,id,"style"),mut out)) is .Err { return }
+        }
+        out.push(">")
+        if void_element(node.tag) { return }
+    }
+    for c in node.children { dom_serialize(vm,c,true,plain,mut out,depth+1) }
+    if wrap { out.push("</${node.tag}>") }
+}
+
+pub fn Machine.dom_html(vm: Machine, target: Val, outer: bool) -> str {
+    let out = ""
+    if dom_id(vm,target) is .Some(id) { dom_serialize(vm,id,outer,false,mut out,0) }
+    out
+}
+
+priv fn dom_value(vm: Machine, id: Option<u64>) -> Val {
+    if id is .Some(index) { return vm.dom.nodes[index].value.clone() }
+    .Null
+}
+
+pub fn dom_prop(vm: Machine, target: Val, key: str) -> Option<Val> {
+    let .Some(id) = dom_id(vm,target) else { return .None }
+    let node = vm.dom.nodes[id]
+    let tag = node.tag
+    let value: Val = match key {
+        "innerWidth" if tag == "#window" => .Num(vm.dom.vw)
+        "innerHeight" if tag == "#window" => .Num(vm.dom.vh)
+        "getBoundingClientRect" | "elementFromPoint" => .Native("DOM.$key")
+        "appendChild" | "append" | "remove" | "removeChild" | "replaceChildren" | "contains" |
+        "addEventListener" | "removeEventListener" | "dispatchEvent" | "click" | "focus" | "blur" |
+        "setAttribute" | "getAttribute" | "removeAttribute" | "hasAttribute" |
+        "querySelector" | "querySelectorAll" | "matches" | "closest" |
+        "getElementsByTagName" | "getElementsByClassName" => .Native("DOM.$key")
+        "createElement" | "createTextNode" | "createDocumentFragment" | "getElementById" if tag == "#document" => .Native("DOM.$key")
+        "nodeType" => .Num(match tag { "#document" => 9.0, "#text" => 3.0, "#fragment" => 11.0, _ => 1.0 })
+        "tagName" | "nodeName" => .Str(if tag.starts_with("#") { tag.clone() } else { std.text.ascii_upper_str(tag) })
+        "localName" => .Str(tag.clone())
+        "ownerDocument" => if tag == "#document" { .Null } else { vm.dom.document.clone() }
+        "parentNode" | "parentElement" => dom_value(vm,node.parent)
+        "firstChild" => dom_value(vm,node.children.get_cloned(0))
+        "lastChild" => if node.children.is_empty() { .Null } else { dom_value(vm,node.children.get_cloned(node.children.len()-1)) }
+        "firstElementChild" | "lastElementChild" | "childElementCount" => {
+            let .Obj(i) = node.elements else { return .Some(.Null) }
+            let children = vm.heap[i].items
+            if key == "childElementCount" { .Num(children.len().to_f64()) }
+            else if children.is_empty() { .Null }
+            else if key == "lastElementChild" { children[children.len()-1].clone() } else { children[0].clone() }
+        }
+        "childNodes" => node.all.clone()
+        "children" => node.elements.clone()
+        "style" => node.style.clone()
+        "classList" => node.classes.clone()
+        "outerHTML" | "innerHTML" => .Str(vm.dom_html(target,key == "outerHTML"))
+        "innerText" | "textContent" => {
+            let out = ""
+            dom_serialize(vm,id,false,true,mut out,0)
+            .Str(move out)
+        }
+        "nodeValue" | "data" if tag == "#text" => .Str(node.text.clone())
+        "disabled" | "hidden" | "checked" | "selected" => .Bool(node.attrs.contains(key))
+        "className" | "htmlFor" | "id" | "value" | "href" | "src" | "title" | "type" | "name" if !tag.starts_with("#") => {
+            let attr = dom_attribute(vm,id,dom_attr_name(key))
+            if attr is .Null { .Str("") } else { .Str(vm.display(attr)) }
+        }
+        "isConnected" => if dom_id(vm,vm.dom.document) is .Some(doc) { .Bool(dom_contains(vm,doc,id)) } else { .Bool(false) }
+        _ if tag == "#window" => return (try vm.variable(0,key)).ok()
+        _ => return .None
+    }
+    .Some(move value)
+}
+
+pub fn Machine.dom_set(mut vm: Machine, target: Val, key: str, value: Val) -> bool fails { Fault } {
+    let .Some(id) = dom_id(vm,target) else { return false }
+    if key == "title" && vm.dom.nodes[id].tag == "#document" { return false }
+    match key {
+        "textContent" | "innerText" | "nodeValue" | "data" | "innerHTML" => {
+            vm.dom_clear(target)?
+            let text = if value is .Null | .Undef { "" } else { vm.display(value) }
+            if vm.dom.nodes[id].tag == "#text" { vm.dom.nodes[id].text = move text }
+            else if key == "innerHTML" { vm.dom_markup(target,text)? }
+            else if !text.is_empty() {
+                let child = vm.dom_text(text)
+                vm.dom_append(target,child)?
+            }
+        }
+        "className" | "htmlFor" | "id" | "value" | "href" | "src" | "title" | "name" |
+        "type" | "style" | "checked" | "disabled" | "hidden" | "selected" => vm.dom_attr(id,key,value)?
+        _ => return false
+    }
+    true
+}
+
+priv fn dom_match(vm: Machine, id: u64, selector: str) -> bool {
+    let node = vm.dom.nodes[id]
+    if node.tag.starts_with("#") || selector.is_empty() { return false }
+    let i: u64 = 0
+    while i < selector.len() {
+        let marker = selector.byte(i)
+        if marker == '[' {
+            let end = selector.find_from("]",i+1) ?? return false
+            let expr = selector[i+1..end].clone()
+            if (try expr.split_once("=")) is .Ok(pair) {
+                let value = pair.after.replace("\"","").replace("'","")
+                if dom_attribute(vm,id,pair.before) != .Str(value) { return false }
+            } else if !node.attrs.contains(expr) { return false }
+            i = end+1
+            continue
+        }
+        if marker == '.' || marker == '#' { i += 1 }
+        let start = i
+        while i < selector.len() && !(selector.byte(i) is '.' | '#' | '[') { i += 1 }
+        let text = selector[start..i].clone()
+        if marker == '#' {
+            if node.attrs.lookup("id") != .Some(.Str(text)) { return false }
+        } else if marker == '.' {
+            let classes = vm.display(dom_attribute(vm,id,"class")).split(" ")
+            if !classes.contains(text) { return false }
+        } else if text != "*" && node.tag != std.text.ascii_lower_str(text) { return false }
+    }
+    true
+}
+
+priv fn selector_matches(vm:Machine,id:u64,query:str) -> bool {
+    if vm.dom.nodes[id].tag.starts_with("#") || query.is_empty() { return false }
+    if !query.contains(",") && !query.contains(">") && !query.contains(" ") && !query.contains(":") {
+        return dom_match(vm,id,query)
+    }
+    for group in query.split(",") {
+        let parts = group.trim().replace(">"," > ").split_whitespace()
+        if !parts.is_empty() && parts.len() <= 64 && matches_rule(vm,id,parts) { return true }
+    }
+    false
+}
+
+priv fn dom_search(vm: Machine, id: u64, selector: str, mut matches: Vec<Val>, depth: u64) {
+    if depth > 192 { return }
+    for c in vm.dom.nodes[id].children {
+        if selector_matches(vm,c,selector) { matches.push(vm.dom.nodes[c].value.clone()) }
+        dom_search(vm,c,selector,mut matches,depth+1)
+    }
+}
+
+// Parse a static HTML fragment without evaluating JavaScript or JSX expressions.
+// This intentionally accepts a small, balanced subset of HTML.
+pub fn Machine.dom_markup(mut vm: Machine, root: Val, text: str) fails { Fault } {
+    let stack: Vec<Val> = [root.clone()]
+    let lower = std.text.ascii_lower_str(text)
+    let i: u64 = 0
+    let line: u64 = 1
+    while i < text.len() {
+        let parent = stack[stack.len()-1].clone()
+        if text.byte(i) != '<' || !(name_start(byte_at(text,i+1)) || byte_at(text,i+1) is '/' | '!') {
+            let start = i
+            i += 1
+            while i < text.len() && text.byte(i) != '<' { i += 1 }
+            let child = vm.dom_text(jsx_decode(text[start..i].clone()))
+            vm.dom_append(parent,child)?
+            continue
+        }
+        if text[i..text.len()].starts_with("<!--") {
+            let end = text.find_from("-->",i+4) ?? fail Fault { msg: "Unclosed HTML comment" }
+            i = end+3
+            continue
+        }
+        i += 1
+        let closing = byte_at(text,i) == '/'
+        if closing { i += 1 }
+        let raw = jsx_name(text,mut i,line) ?? fail Fault { msg: "Expected an HTML tag" }
+        let tag = std.text.ascii_lower_str(raw)
+        if closing {
+            jsx_space(text,mut i,mut line)
+            if stack.len() == 1 || vm.dom.nodes[node_id(vm,parent)?].tag != tag || byte_at(text,i) != '>' {
+                fail Fault { msg: "Mismatched closing tag </$tag>" }
+            }
+            let _ = stack.pop() ?? .Null
+            i += 1
+            continue
+        }
+        let child = vm.dom_element(tag)?
+        let id = node_id(vm,child)?
+        loop {
+            jsx_space(text,mut i,mut line)
+            if byte_at(text,i) is '/' | '>' { break }
+            let key = jsx_name(text,mut i,line) ?? fail Fault { msg: "Expected an HTML attribute" }
+            jsx_space(text,mut i,mut line)
+            let value = Val.Bool(true)
+            if byte_at(text,i) == '=' {
+                i += 1
+                jsx_space(text,mut i,mut line)
+                let q = byte_at(text,i)
+                let quoted = q is '\'' | '"'
+                if quoted { i += 1 }
+                let start = i
+                while i < text.len() {
+                    let ch = text.byte(i)
+                    if (quoted && ch == q) || (!quoted && (ch <= 32 || ch == '>')) { break }
+                    i += 1
+                }
+                if i == text.len() { fail Fault { msg: "Unclosed attribute '$key'" } }
+                value = .Str(jsx_decode(text[start..i].clone()))
+                if quoted { i += 1 }
+            }
+            vm.dom_attr(id,std.text.ascii_lower_str(key),value)?
+        }
+        let single = byte_at(text,i) == '/'
+        if single { i += 1 }
+        if byte_at(text,i) != '>' { fail Fault { msg: "Expected '>' after <$tag" } }
+        i += 1
+        vm.dom_append(parent,child)?
+        if !single && (tag == "script" || tag == "style") {
+            // Raw text: preserve operators, entity spellings and markup in
+            // quoted strings until the matching HTML end tag.
+            let close = "</$tag"
+            let end = i
+            loop {
+                end = lower.find_from(close,end) ?? fail Fault {msg:"Missing </$tag>"}
+                let mark = byte_at(text,end+close.len())
+                if mark == '>' || mark <= 32 { break }
+                end += close.len()
+            }
+            let rawtext = vm.dom_text(text[i..end].clone())
+            vm.dom_append(child,rawtext)?
+            i = end
+        }
+        if !single && !void_element(tag) { stack.push(move child) }
+        if stack.len() > 192 { fail Fault { msg: "HTML fragment too deeply nested" } }
+    }
+    if stack.len() > 1 { fail Fault { msg: "Unclosed HTML tag" } }
+}
+
+priv fn Machine.dom_event(mut vm: Machine, kind: str, init: Val, automatic: bool) -> Val {
+    let event = Cell { tag: "event" }
+    event.fields.insert("type",.Str(kind.clone()))
+    event.fields.insert("defaultPrevented",.Bool(false))
+    event.fields.insert("cancelBubble",.Bool(false))
+    event.fields.insert("bubbles",.Bool(automatic || vm.get_prop(init,"bubbles").truth()))
+    event.fields.insert("cancelable",.Bool(automatic || vm.get_prop(init,"cancelable").truth()))
+    event.fields.insert("detail",vm.get_prop(init,"detail"))
+    for name in ["preventDefault","stopPropagation","stopImmediatePropagation"] {
+        event.fields.insert(name.clone(),.Native("DOM.$name"))
+    }
+    vm.alloc(move event)
+}
+
+priv fn Machine.dom_listen(mut vm: Machine, id: u64, kind: str, callback: Val, remove: bool, once: bool) {
+    for i in 0..vm.dom.nodes[id].listeners.len() {
+        let item = vm.dom.nodes[id].listeners[i]
+        if item.kind == kind && item.callback == callback {
+            if remove { let _ = vm.dom.nodes[id].listeners.try_remove(i) }
+            return
+        }
+    }
+    if !remove {
+        vm.dom.nodes[id].listeners.push(DomListener { kind: kind.clone(), callback: callback.clone(), once })
+    }
+}
+
+priv fn Machine.dom_dispatch(mut vm: Machine, id: u64, event: Val) -> Val
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let .Str(kind) = vm.get_prop(event,"type") else { fail Fault { msg: "Expected an Event" } }
+    let target = vm.dom.nodes[id].value.clone()
+    vm.set_prop(event,"target",move target)?
+    let path: Vec<u64> = [id]
+    let cur = id
+    if vm.get_prop(event,"bubbles").truth() {
+        while vm.dom.nodes[cur].parent is .Some(next) {
+            path.push(next)
+            cur = next
+        }
+        if vm.dom.nodes[cur].tag == "#document" { path.push(node_id(vm,vm.dom.window)?) }
+    }
+    for i in path {
+        let receiver = vm.dom.nodes[i].value.clone()
+        vm.set_prop(event,"currentTarget",receiver.clone())?
+        let listeners = vm.dom.nodes[i].listeners.clone()
+        let handler = vm.get_prop(receiver,"on$kind")
+        if handler is .Func(_) | .Native(_) {
+            let _ = vm.call(handler,receiver,[event.clone()])?
+        }
+        for listener in listeners {
+            if vm.get_prop(event,"immediate").truth() { break }
+            if listener.kind != kind { continue }
+            if listener.once { vm.dom_listen(i,kind,listener.callback,true,false) }
+            let _ = vm.call(listener.callback,receiver,[event.clone()])?
+        }
+        if vm.get_prop(event,"cancelBubble").truth() { break }
+    }
+    vm.set_prop(event,"currentTarget",.Null)?
+    .Bool(!vm.get_prop(event,"defaultPrevented").truth())
+}
+
+priv fn Machine.dom_classes(mut vm: Machine, receiver: Val, method: str, args: Vec<Val>) -> Val fails { Fault } {
+    let .Obj(i) = receiver else { fail Fault { msg: "Expected classList" } }
+    let id = node_id(vm,argument(vm.heap[i].items,0))?
+    let original = dom_attribute(vm,id,"class")
+    let values: Vec<str> = []
+    if original is .Str(text) {
+        for part in text.split(" ") { if !part.is_empty() { values.push(part.clone()) } }
+    }
+    let result = Val.Undef
+    for arg in args {
+        let name = vm.display(arg)
+        let exists = values.contains(name)
+        if method == "DOM.classList.contains" { return .Bool(exists) }
+        let toggle = method == "DOM.classList.toggle"
+        let add = method == "DOM.classList.add" || (toggle && (if args.len() > 1 { args[1].truth() } else { !exists }))
+        if !exists && add { values.push(name.clone()) }
+        if exists && !add { values = values.filter { x => x != name } }
+        if toggle { result = .Bool(add); break }
+    }
+    vm.dom_attr(id,"class",.Str(std.text.join(values," ")))?
+    result
+}
+
+pub fn Machine.dom_api(mut vm: Machine, name: str, receiver: Val, args: Vec<Val>) -> Val
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let a = argument(args,0)
+    let b = argument(args,1)
+    match name {
+        "DOM.getBoundingClientRect" | "DOM.getComputedStyle" | "DOM.getPropertyValue" | "DOM.elementFromPoint" => return vm.geometry(name,receiver,args)?
+        "DOM.Event" => return vm.dom_event(vm.display(a),b,false)
+        "DOM.preventDefault" => {
+            if vm.get_prop(receiver,"cancelable").truth() { vm.set_prop(receiver,"defaultPrevented",.Bool(true))? }
+            return .Undef
+        }
+        "DOM.stopPropagation" | "DOM.stopImmediatePropagation" => {
+            vm.set_prop(receiver,"cancelBubble",.Bool(true))?
+            if name == "DOM.stopImmediatePropagation" { vm.set_prop(receiver,"immediate",.Bool(true))? }
+            return .Undef
+        }
+        _ if name.starts_with("DOM.classList.") => return vm.dom_classes(receiver,name,args)?
+        _ => {}
+    }
+    let id = node_id(vm,receiver)?
+    match name {
+        "DOM.createElement" => vm.dom_element(vm.display(a))?
+        "DOM.createTextNode" => vm.dom_text(vm.display(a))
+        "DOM.createDocumentFragment" => {
+            let index = vm.dom_create("#fragment","")
+            vm.dom.nodes[index].value.clone()
+        }
+        "DOM.appendChild" => { vm.dom_append(receiver,a)?; a }
+        "DOM.append" | "DOM.replaceChildren" => {
+            if name == "DOM.replaceChildren" { vm.dom_clear(receiver)? }
+            for value in args {
+                if vm.dom_is_node(value) { vm.dom_append(receiver,value)? }
+                else {
+                    let text = vm.display(value)
+                    let child = vm.dom_text(text)
+                    vm.dom_append(receiver,child)?
+                }
+            }
+            .Undef
+        }
+        "DOM.removeChild" => {
+            let child = node_id(vm,a)?
+            if vm.dom.nodes[child].parent != .Some(id) { fail Fault { msg: "Expected a child of this node" } }
+            vm.dom_detach(child)
+            a
+        }
+        "DOM.remove" => { vm.dom_detach(id); .Undef }
+        "DOM.contains" => .Bool(if dom_id(vm,a) is .Some(i) { dom_contains(vm,id,i) } else { false })
+        "DOM.matches" => .Bool(selector_matches(vm,id,vm.display(a)))
+        "DOM.closest" => {
+            let selector = vm.display(a)
+            let cur = id
+            loop {
+                if selector_matches(vm,cur,selector) { return vm.dom.nodes[cur].value.clone() }
+                let .Some(parent) = vm.dom.nodes[cur].parent else { break }
+                cur = parent
+            }
+            .Null
+        }
+        "DOM.querySelector" | "DOM.querySelectorAll" | "DOM.getElementById" |
+        "DOM.getElementsByClassName" | "DOM.getElementsByTagName" => {
+            let query = match name {
+                "DOM.getElementById" => "#${vm.display(a)}"
+                "DOM.getElementsByClassName" => ".${vm.display(a)}"
+                _ => vm.display(a).trim()
+            }
+            let found: Vec<Val> = []
+            dom_search(vm,id,query,mut found,0)
+            if name == "DOM.querySelector" || name == "DOM.getElementById" { found.get_cloned(0) ?? .Null }
+            else { vm.array(move found) }
+        }
+        "DOM.setAttribute" => {
+            let key = vm.display(a)
+            let text = vm.display(b)
+            vm.dom_attr(id,key,.Str(move text))?
+            .Undef
+        }
+        "DOM.removeAttribute" => { vm.dom_attr(id,vm.display(a),.Null)?; .Undef }
+        "DOM.hasAttribute" => .Bool(dom_attribute(vm,id,vm.display(a)) != .Null)
+        "DOM.getAttribute" => {
+            let value = dom_attribute(vm,id,vm.display(a))
+            if value == .Null { .Null } else { .Str(vm.display(value)) }
+        }
+        "DOM.addEventListener" | "DOM.removeEventListener" => {
+            let once = vm.get_prop(argument(args,2),"once").truth()
+            vm.dom_listen(id,vm.display(a),b,name == "DOM.removeEventListener",once)
+            .Undef
+        }
+        "DOM.dispatchEvent" => vm.dom_dispatch(id,a)?
+        "DOM.click" | "DOM.focus" | "DOM.blur" => {
+            if name == "DOM.click" && vm.get_prop(receiver,"disabled").truth() { return .Undef }
+            if name != "DOM.click" {
+                let document = vm.dom.document.clone()
+                vm.set_prop(document,"activeElement",if name == "DOM.focus" { receiver.clone() } else { .Null })?
+            }
+            let event = vm.dom_event(name[4..name.len()].clone(),.Undef,true)
+            if name == "DOM.click" {
+                vm.set_prop(event,"clientX",args.get_cloned(0) ?? .Num(0.0))?
+                vm.set_prop(event,"clientY",args.get_cloned(1) ?? .Num(0.0))?
+                vm.set_prop(event,"button",.Num(0.0))?
+            }
+            let _ = vm.dom_dispatch(id,event)?
+            .Undef
+        }
+        _ => fail Fault { msg: "Unknown DOM method $name" }
+    }
+}

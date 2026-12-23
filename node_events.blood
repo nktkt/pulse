@@ -1,0 +1,140 @@
+namespace pulse
+
+pub fn event_prop(key: str) -> Option<Val> {
+    match key {
+        "constructor" => .Some(.Native("events"))
+        "on" | "addListener" | "off" | "removeListener" | "once" | "emit" |
+        "prependListener" | "prependOnceListener" | "removeAllListeners" |
+        "listeners" | "listenerCount" | "eventNames" | "getMaxListeners" |
+        "setMaxListeners" => .Some(.Native("events.prototype.$key"))
+        _ => .None
+    }
+}
+
+priv fn Machine.emitter_index(vm: Machine, target: Val) -> u64 fails { Fault } {
+    if target is .Obj(i) && vm.heap[i].tag == "emitter" { return i }
+    fail Fault {msg:"Expected an EventEmitter"}
+}
+
+priv fn Machine.attach_listener(mut vm: Machine, id: u64, key: str, callback: Val,
+    once: bool, prepend: bool, reject: Val) fails { Fault } {
+    if callback.js_type() != "function" { fail Fault {msg:"Expected an event callback"} }
+    let record = Cell {}
+    record.fields.insert("name",.Str(key.clone()))
+    record.fields.insert("callback",callback.clone())
+    record.fields.insert("once",.Bool(once))
+    record.fields.insert("reject",reject.clone())
+    let listener = vm.alloc(move record)
+    vm.heap[id].items.push(move listener)
+    if prepend {
+        let last = vm.heap[id].items.len()-1
+        for i in 0..last { vm.heap[id].items.swap(last-i,last-i-1) }
+    }
+}
+
+// Snapshot listeners at emit time. A one-shot listener is detached before
+// invocation so a recursive emit cannot invoke the same listener twice.
+priv fn Machine.emit_event(mut vm: Machine, target: Val, id: u64, key: str, data: Vec<Val>) -> Val
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails {Fault} {
+    let snapshot = vm.heap[id].items.clone()
+    let handled = false
+    for entry in snapshot {
+        let event = vm.get_prop(entry,"name")
+        let reject = vm.get_prop(entry,"reject")
+        let async_slot = !(reject is .Undef)
+        let as_error = async_slot && key == "error" && event != .Str("error")
+        if !as_error && event != .Str(key.clone()) { continue }
+        if vm.get_prop(entry,"once").truth() {
+            if vm.get_prop(entry,"fired").truth() { continue }
+            vm.set_prop(entry,"fired",.Bool(true))?
+            for ix in 0..vm.heap[id].items.len() {
+                if vm.heap[id].items[ix] == entry {
+                    let _ = vm.heap[id].items.try_remove(ix)
+                    break
+                }
+            }
+        }
+        handled = true
+        let callback = vm.get_prop(entry,"callback")
+        if as_error {
+            let _ = vm.call(reject,.Undef,[argument(data,0)])?
+        } else if async_slot {
+            let value = vm.array(data.clone())
+            let _ = vm.call(callback,.Undef,[move value])?
+        } else {
+            let _ = vm.call(callback,target,data)?
+        }
+    }
+    if !handled && key == "error" {
+        let error = argument(data,0)
+        fail Fault {msg:"Unhandled error event: ${vm.display(error)}",value:move error}
+    }
+    .Bool(handled)
+}
+
+pub fn Machine.event_op(mut vm: Machine, name: str, receiver: Val, args: Vec<Val>) -> Val
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails {Fault} {
+    if name is "events" | "events.EventEmitter" { return vm.alloc(Cell {tag:"emitter"}) }
+    let a = argument(args,0)
+    let b = argument(args,1)
+    if name == "events.once" {
+        let id = vm.emitter_index(a)?
+        let pair = vm.promise_api("Promise.withResolvers",.Undef,[])?
+        let resolve = vm.get_prop(pair,"resolve")
+        let reject = vm.get_prop(pair,"reject")
+        let key = vm.display(b)
+        vm.attach_listener(id,key,resolve,true,false,reject)?
+        return vm.get_prop(pair,"promise")
+    }
+    if name is "events.listenerCount" | "events.getEventListeners" {
+        let op = if name == "events.listenerCount" { "listenerCount" } else { "listeners" }
+        return vm.event_op("events.prototype.$op",a,[move b])?
+    }
+    if !name.starts_with("events.prototype.") { fail Fault {msg:"Unsupported EventEmitter API $name"} }
+    let id = vm.emitter_index(receiver)?
+    let op = name["events.prototype.".len()..]
+    let key = vm.display(a)
+    match op {
+        "on" | "addListener" | "once" | "prependListener" | "prependOnceListener" => {
+            vm.attach_listener(id,key,b,op == "once" || op == "prependOnceListener",op.starts_with("prepend"),.Undef)?
+        }
+        "off" | "removeListener" | "removeAllListeners" => {
+            let all = op == "removeAllListeners"
+            let i = vm.heap[id].items.len()
+            while i > 0 {
+                i -= 1
+                let entry = vm.heap[id].items[i].clone()
+                if !(all && args.is_empty()) && vm.get_prop(entry,"name") != .Str(key.clone()) { continue }
+                if all || vm.get_prop(entry,"callback") == b {
+                    let _ = vm.heap[id].items.try_remove(i)
+                    if !all { break }
+                }
+            }
+        }
+        "emit" => {
+            let data: Vec<Val> = if args.len() > 1 { args.slice(1,args.len()) } else { [] }
+            return vm.emit_event(receiver,id,key,data)?
+        }
+        "eventNames" | "listeners" | "listenerCount" => {
+            let list: Vec<Val> = []
+            for entry in vm.heap[id].items {
+                let event = vm.get_prop(entry,"name")
+                if op == "eventNames" {
+                    if !list.contains(event) { list.push(move event) }
+                } else if event == .Str(key.clone()) {
+                    let f = vm.get_prop(entry,"callback")
+                    if op == "listeners" || b is .Undef || b == f { list.push(move f) }
+                }
+            }
+            if op == "listenerCount" { return .Num(list.len().to_f64()) }
+            return vm.array(move list)
+        }
+        "getMaxListeners" => return vm.heap[id].fields.lookup("_maxListeners") ?? .Num(10.0)
+        "setMaxListeners" => {
+            if !(a is .Num(n) && n >= 0.0) { fail Fault {msg:"Invalid listener limit"} }
+            vm.heap[id].fields.insert("_maxListeners",a.clone())
+        }
+        _ => fail Fault {msg:"Unsupported event method $op"}
+    }
+    receiver.clone()
+}

@@ -1,0 +1,164 @@
+namespace pulse
+
+priv layer PromiseFixture = {
+    std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Stdio.Capture,
+    std.sys.Net.Live, std.sys.SystemProcess, Registry.Offline
+}
+
+test "promise executors run immediately, reactions precede timers, first resolution wins" {
+    provide { PromiseFixture } {
+        let code = """
+            console.log('start')
+            new Promise((resolve, reject) => {
+              console.log('executor')
+              resolve(40)
+              reject('ignored')
+            }).then(n => n + 2).then(console.log)
+            const id = setTimeout(() => console.log('cancelled'), 0)
+            clearTimeout(id)
+            setTimeout(console.log, 0, 'timer')
+            queueMicrotask(() => console.log('queued'))
+            console.log('end')
+            """
+        assert dispatch(["-e",code],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "start\nexecutor\nend\nqueued\n42\ntimer\n"
+    }
+}
+
+test "async functions suspend without repeating effects and resume in order" {
+    provide { PromiseFixture } {
+        let code = """
+            let trace = []
+            async function counter(n: number): Promise<number> {
+              trace.push('called')
+              let total = 0
+              for (let i = 0; i < n; i++) {
+                trace.push(i)
+                total += await Promise.resolve(i)
+              }
+              return total
+            }
+            const work = counter(3)
+            trace.push('sync')
+            queueMicrotask(() => trace.push('queued'))
+            console.log(await work, trace.join(','))
+            """
+        assert dispatch(["-e",code],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "3 called,0,sync,1,queued,2\n"
+    }
+}
+
+test "promise combinators preserve input order and observe losing promises" {
+    provide { PromiseFixture } {
+        let code = """
+            const delayed = (ms, value) => new Promise(r => setTimeout(r, ms, value))
+            const list = [delayed(20, 'slow'), delayed(1, 'fast')]
+            const both = Promise.all(list)
+            console.log(await Promise.race(list))
+            console.log((await both).join(','))
+            const settled = await Promise.allSettled([1, Promise.reject(2)])
+            console.log(settled[0].status, settled[1].reason)
+            console.log(await Promise.any([Promise.reject('bad'), 5]))
+            try { await Promise.any([Promise.reject('a'), Promise.reject('b')]) }
+            catch (e) { console.log(e.name, e.errors.join(',')) }
+            console.log((await Promise.all([])).length)
+            """
+        assert dispatch(["-e",code],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "fast\nslow,fast\nfulfilled 2\n5\nAggregateError a,b\n0\n"
+    }
+}
+
+test "caught rejections, thrown errors and finally remain observable" {
+    provide { PromiseFixture } {
+        let code = """
+            const job = async () => {
+              try { await Promise.reject(new Error('oops')) }
+              catch (e) { console.log(e.message); await Pulse.sleep(1); throw 'recover' }
+              finally { console.log('inner') }
+            }
+            const value = await job().catch(x => x + 'ed').finally(async () => {
+              await Pulse.sleep(1)
+              console.log('outer')
+            })
+            console.log(value)
+            """
+        assert dispatch(["-e",code],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "oops\ninner\nouter\nrecovered\n"
+        assert dispatch(["-e","Promise.reject('unhandled')"],0) == 1
+        assert dispatch(["-e","await new Promise(() => {})"],0) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Unhandled promise rejection")
+    }
+}
+
+test "async default export and top-level await survive minified bundles" {
+    provide { PromiseFixture } {
+        std.sys.write_text("counter.ts","""
+            const base = await Promise.resolve(40)
+            export default async function add(x: number) { await Pulse.sleep(1); return base + x }
+            """)?
+        std.sys.write_text("main.ts","import add from './counter'; console.log(await add(2))")?
+        assert dispatch(["build","main.ts","--minify"],0) == 0
+        assert dispatch(["dist/main.js"],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.ends_with("42\n")
+    }
+}
+
+test "async tests count rejected promises as failures and finished assertions as passes" {
+    provide { PromiseFixture } {
+        std.sys.write_text("async.test.ts","""
+            import {test, expect} from 'pulse:test'
+            test('later', async () => { await Pulse.sleep(1); expect(1).toBe(2) })
+            test('now', async () => expect(await Promise.resolve(2)).toBe(2))
+            test('chain', () => Promise.reject('bad'))
+            """)?
+        assert dispatch(["test"],0) == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("1 passed, 2 failed")
+    }
+}
+
+test "pending resolver, adopted promises, self resolution and thenables" {
+    provide { PromiseFixture } {
+        let code = """
+            const d = Promise.withResolvers()
+            d.resolve(Promise.resolve(4))
+            d.reject('ignored')
+            console.log(await d.promise)
+            const t = {then(resolve) { resolve(6) }}
+            console.log(await Promise.resolve(t))
+            const self = Promise.resolve().then(() => self)
+            console.log(await self.catch(e => e.name))
+            """
+        assert dispatch(["-e",code],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "4\n6\nTypeError\n"
+    }
+}
+
+test "promise assertion matchers resolve, reject and negate" {
+    provide { PromiseFixture } {
+        std.sys.write_text("match.test.ts","""
+            import {test, expect} from 'bun:test'
+            test('yes', async () => {
+              await expect(Promise.resolve(42)).resolves.toBe(42)
+              await expect(Promise.resolve([1,2])).resolves.not.toContain(3)
+              await expect(Promise.reject(new Error('oops'))).rejects.toThrow('oops')
+              await expect(Promise.reject('fail')).rejects.toBe('fail')
+            })
+            test('wrong status', () => expect(Promise.resolve(3)).rejects.toBe(3))
+            test('wrong value', () => expect(Promise.resolve(3)).resolves.toBe(4))
+            """)?
+        assert dispatch(["test"],0) == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("1 passed, 2 failed")
+    }
+}
+
+test "native Promise identity and constructor survive chaining and async calls" {
+    provide { PromiseFixture } {
+        let code = """
+            const p = (async () => 1)()
+            console.log(p instanceof Promise, p.constructor === Promise)
+            console.log(Promise.resolve(p) === p, p.then(n => n) instanceof Promise)
+            """
+        assert dispatch(["-e",code],0) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "true true\ntrue true\n"
+    }
+}

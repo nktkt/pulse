@@ -1,0 +1,370 @@
+namespace pulse
+
+// Urgent work is completed in the caller. Transitions have one resumable
+// draft per root, and one outstanding event-loop callback per root at most.
+pub struct ReactWork {
+    scheduled: bool = false
+    retry: bool = false
+    replacement: Option<Val> = .None
+    updates: Map<u64,Val> = Map.new()
+    indicators: Set<u64> = Set.new()
+    deferred: Set<u64> = Set.new()
+    draft: ReactDraft = ReactDraft {}
+}
+
+pub struct ReactDraft {
+    started: bool = false
+    stack: Vec<Fiber> = []
+    operations: Vec<HostOp> = []
+    hooks: Vec<(u64,Hook)> = []
+    boundaries: Vec<Boundary> = []
+}
+
+// Checkpoints let a pending resource replace only its nearest subtree with a
+// fallback. Work for siblings and committed UI remain intact.
+priv struct Boundary {
+    stack: u64
+    operations: u64
+    hooks: u64
+    fallback: Fiber
+}
+
+// A frame describes a single component, host element or list cursor. Context
+// values travel with the frame so yielding never leaks a provider's value.
+priv struct Fiber {
+    value: Val
+    path: str = ""
+    parent: u64 = 0
+    depth: u64 = 0
+    cursor: u64 = 0
+    boundary: Option<u64> = .None
+    contexts: Vec<Provider> = []
+}
+
+priv struct Provider {
+    id: u64
+    value: Val
+}
+
+// Parent zero denotes the container. Other parents index previously created
+// nodes, allowing a flat commit pass with no user component callbacks.
+pub struct HostOp {
+    tag: str
+    path: str
+    parent: u64
+    value: Val
+}
+
+priv fn react_pending(work: ReactWork) -> bool {
+    work.retry || work.replacement.is_some() || work.updates.len() > 0 || work.deferred.len() > 0
+}
+
+pub fn Machine.react_schedule(mut vm: Machine, root: u64)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if vm.react.roots[root].work.scheduled { return }
+    vm.react.roots[root].work.scheduled = true
+    let _ = vm.promise_api("setImmediate",.Undef,[.Native("React.work"),.Num(root.to_f64())])?
+}
+
+pub fn Machine.react_transition(mut vm: Machine, callback: Val, owner: Option<u64>) -> Val
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let previous = vm.react.transition
+    vm.react.transition = true
+    let result = try vm.call(callback,.Undef,[])
+    vm.react.transition = previous
+    if result is .Err(error) { fail error.clone() }
+    if owner is .Some(id) && id < vm.react.hooks.len() && vm.react.hooks[id].live {
+        let root = vm.react.hooks[id].root
+        let urgent = false
+        if result is .Ok(.Obj(p)) && vm.heap[p].tag == "promise" {
+            let count = vm.react.roots[root].actions.lookup(id) ?? 0
+            vm.react.roots[root].actions.insert(id,count+1)
+            let _ = vm.promise_api("promise.finally",.Obj(p),[.Native("React.done#$id")])?
+            urgent = count == 0
+        }
+        if react_pending(vm.react.roots[root].work) && vm.react.roots[root].work.indicators.insert(id) {
+            urgent = true
+        }
+        if urgent { vm.update_root(root)? }
+    }
+    .Undef
+}
+
+pub fn Machine.finish_action(mut vm: Machine, id: u64)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if id >= vm.react.hooks.len() || !vm.react.hooks[id].live { return }
+    let root = vm.react.hooks[id].root
+    let .Some(count) = vm.react.roots[root].actions.remove(id) else { return }
+    if count > 1 { vm.react.roots[root].actions.insert(id,count-1); return }
+    if react_pending(vm.react.roots[root].work) {
+        let _ = vm.react.roots[root].work.indicators.insert(id)
+    }
+    vm.update_root(root)?
+}
+
+pub fn Machine.render_root(mut vm: Machine, root: u64, tree: Val, unmount: bool)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if vm.react.background && vm.react.active == root+1 {
+        fail Fault { msg: "Cannot replace the root during concurrent render" }
+    }
+    if unmount {
+        vm.react.roots[root].closed = true
+        vm.react.roots[root].tree = .Null
+        vm.react.roots[root].work = ReactWork {}
+    } else if vm.react.transition {
+        vm.react.roots[root].work.replacement = .Some(tree.clone())
+        vm.react.roots[root].work.draft = ReactDraft {}
+        vm.react_schedule(root)?
+        return
+    } else {
+        vm.react.roots[root].work.replacement = .None
+        vm.react.roots[root].tree = tree.clone()
+    }
+    vm.update_root(root)?
+}
+
+priv fn child_frame(frame: Fiber, value: Val, path: str) -> Fiber {
+    Fiber { value: value.clone(), path: path.clone(), parent: frame.parent,
+        depth: frame.depth+1, boundary:frame.boundary, contexts: frame.contexts.clone() }
+}
+
+priv fn Machine.component_step(mut vm: Machine, frame: Fiber, func: Val, props: Val,
+        location: str, forward: bool, consumer: bool) -> Val
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let prior: Vec<Provider> = []
+    for binding in frame.contexts {
+        let old = vm.heap[binding.id].fields.lookup("current") ?? .Undef
+        prior.push(Provider { id: binding.id, value: old })
+        vm.heap[binding.id].fields.insert("current",binding.value.clone())
+    }
+    defer {
+        while !prior.is_empty() {
+            let .Ok(item) = try prior.pop() else { break }
+            vm.heap[item.id].fields.insert("current",item.value.clone())
+        }
+    }
+    if consumer { return vm.call(func,.Undef,[vm.get_prop(props,"current")])? }
+    vm.draw_component(func,props,location,forward)?
+}
+
+priv fn Machine.fiber_step(mut vm: Machine, root: u64, move frame: Fiber)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if frame.depth > 128 { fail Fault {msg:"Cyclic or deeply nested JSX children"} }
+    let value = frame.value.clone()
+    if value is .Undef | .Null | .Bool(_) { return }
+    if value is .Str(_) | .Num(_) {
+        let text = vm.display(value)
+        if !text.is_empty() {
+            vm.react.roots[root].work.draft.operations.push(HostOp {
+                tag:"#text", path:"${frame.path}/#text", parent:frame.parent, value:.Str(move text)
+            })
+        }
+        return
+    }
+    let .Obj(i) = value else { fail Fault {msg:"Invalid React child"} }
+    let tag = vm.heap[i].tag.clone()
+    if tag == "array" {
+        let j = frame.cursor
+        if j >= vm.heap[i].items.len() { return }
+        let item = vm.heap[i].items[j].clone()
+        let key = vm.get_prop(item,"key")
+        let part = if key is .Str(s) { "k${s.len()}:$s" } else { "i$j" }
+        let child = child_frame(frame,item,"${frame.path}/$part")
+        if j+1 < vm.heap[i].items.len() {
+            frame.cursor += 1
+            vm.react.roots[root].work.draft.stack.push(move frame)
+        }
+        vm.react.roots[root].work.draft.stack.push(move child)
+        return
+    }
+    if tag == "portal" {
+        let target = vm.heap[i].items[1].clone()
+        let child = child_frame(frame,vm.heap[i].items[0],"${frame.path}/portal")
+        vm.react.roots[root].work.draft.operations.push(HostOp {
+            tag:"#portal",path:"",parent:frame.parent,value:target
+        })
+        child.parent = vm.react.roots[root].work.draft.operations.len()
+        vm.react.roots[root].work.draft.stack.push(move child)
+        return
+    }
+    if tag != "jsx" { fail Fault {msg:"Expected an element, text, number, or array. Await asynchronous data before rendering."} }
+    let component = vm.get_prop(value,"type")
+    let props = vm.get_prop(value,"props")
+    let children = vm.get_prop(props,"children")
+    let route = if vm.get_prop(value,"key") is .Str(key) { "${frame.path}/#${key.len()}:$key" } else { frame.path.clone() }
+    if component is .Str(name) {
+        if !html_name(name) { fail Fault {msg:"Invalid element name"} }
+        if !(vm.get_prop(props,"dangerouslySetInnerHTML") is .Undef | .Null) {
+            fail Fault {msg:"Raw HTML injection is unsupported. Pass JSX children instead."}
+        }
+        let path = "$route/$name"
+        vm.react.roots[root].work.draft.operations.push(HostOp {
+            tag:name.clone(),path:path.clone(),parent:frame.parent,value:props
+        })
+        if !void_element(name) {
+            let child = child_frame(frame,children,path)
+            child.parent = vm.react.roots[root].work.draft.operations.len()
+            vm.react.roots[root].work.draft.stack.push(move child)
+        }
+        return
+    }
+    if component == .Native("React.Suspense") {
+        let index = vm.react.roots[root].work.draft.boundaries.len()
+        let fallback = child_frame(frame,vm.get_prop(props,"fallback"),"$route/fallback")
+        let mark = Boundary {
+            stack: vm.react.roots[root].work.draft.stack.len(),
+            operations: vm.react.roots[root].work.draft.operations.len(),
+            hooks: vm.react.roots[root].work.draft.hooks.len(),
+            fallback
+        }
+        vm.react.roots[root].work.draft.boundaries.push(move mark)
+        let child = child_frame(frame,children,"$route/content")
+        child.boundary = .Some(index)
+        vm.react.roots[root].work.draft.stack.push(move child)
+        return
+    }
+    if component is .Native(n) && (n is "React.Fragment" | "React.StrictMode") {
+        vm.react.roots[root].work.draft.stack.push(child_frame(frame,children,"$route/f"))
+        return
+    }
+    if component is .Obj(ctx) && vm.heap[ctx].tag == "context" {
+        let child = child_frame(frame,children,"$route/context")
+        child.contexts.push(Provider { id:ctx, value:vm.get_prop(props,"value") })
+        vm.react.roots[root].work.draft.stack.push(move child)
+        return
+    }
+    if component is .Obj(c) && vm.heap[c].tag == "consumer" {
+        let context = vm.heap[c].items[0].clone()
+        let content = vm.component_step(frame,children,context,"",false,true)?
+        vm.react.roots[root].work.draft.stack.push(child_frame(frame,content,"$route/consumer"))
+        return
+    }
+    let forward = component is .Obj(f) && vm.heap[f].tag == "forward"
+    let func = if forward && component is .Obj(j) { vm.heap[j].items[0].clone() } else { component }
+    let .Func(id) = func else { fail Fault {msg:"Invalid React component type"} }
+    let location = "$route/c$id"
+    let output = vm.component_step(frame,func,props,location,forward,false)?
+    vm.react.roots[root].work.draft.stack.push(child_frame(frame,output,location))
+}
+
+pub fn Machine.retry_boundary(mut vm: Machine, root: u64, promise: u64)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if root >= vm.react.roots.len() || vm.react.roots[root].closed { return }
+    if !vm.react.roots[root].waiting.remove(promise) { return }
+    vm.react.roots[root].work.retry = true
+    vm.react.roots[root].work.draft = ReactDraft {}
+    vm.react_schedule(root)?
+}
+
+priv fn Machine.suspend_boundary(mut vm: Machine, root: u64, boundary: u64, value: Val, background: bool) -> bool
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let .Obj(i) = value else { fail Fault {msg:"Invalid Suspense resource"} }
+    let promise = vm.heap[i].promise
+    if vm.react.roots[root].waiting.insert(promise) {
+        let wake = Val.Native("React.retry#$root:$promise")
+        let _ = vm.promise_api("promise.then",value,[wake.clone(),move wake])?
+    }
+    // A transition keeps already visible content on screen while data loads.
+    if background && vm.react.roots[root].generation > 0 {
+        vm.react.roots[root].work.draft = ReactDraft {}
+        return true
+    }
+    let mark = vm.react.roots[root].work.draft.boundaries[boundary].clone()
+    vm.react.roots[root].work.draft.stack.truncate(mark.stack)
+    vm.react.roots[root].work.draft.operations.truncate(mark.operations)
+    vm.react.roots[root].work.draft.hooks.truncate(mark.hooks)
+    vm.react.roots[root].work.draft.stack.push(mark.fallback)
+    false
+}
+
+priv fn Machine.react_pass(mut vm: Machine, id: u64, background: bool, force: bool)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let active = vm.react.active
+    let was_background = vm.react.background
+    vm.react.roots[id].busy = true
+    vm.react.roots[id].dirty = false
+    vm.react.active = id+1
+    vm.react.background = background
+    defer {
+        vm.react.active = active
+        vm.react.background = was_background
+        vm.react.roots[id].busy = false
+    }
+    if !background {
+        // An urgent render invalidates incomplete work. Pending state updates
+        // for other hooks are retained and re-rendered from the new baseline.
+        vm.react.roots[id].work.draft = ReactDraft {}
+        if !react_pending(vm.react.roots[id].work) { vm.react.roots[id].work.indicators = Set.new() }
+    }
+    if !vm.react.roots[id].work.draft.started {
+        vm.react.roots[id].waiting = Set.new()
+        let tree = vm.react.roots[id].tree.clone()
+        if background && vm.react.roots[id].work.replacement is .Some(value) { tree = value.clone() }
+        vm.react.roots[id].work.draft.started = true
+        vm.react.roots[id].work.draft.stack.push(Fiber { value:move tree })
+    }
+    // Both a frame quota and time budget bound a turn. An arbitrary user
+    // function is indivisible; after it returns an urgent task may run.
+    let begin = std.sys.Clock.now()
+    let steps: u64 = 0
+    while !vm.react.roots[id].work.draft.stack.is_empty() {
+        let .Ok(frame) = try vm.react.roots[id].work.draft.stack.pop() else { break }
+        let boundary = frame.boundary
+        if (try vm.fiber_step(id,move frame)) is .Err(e) {
+            if e.kind != "react_suspend" { fail e }
+            let .Some(index) = boundary else { fail Fault {msg:e.msg} }
+            if vm.suspend_boundary(id,index,e.value,background)? { return }
+        }
+        steps += 1
+        if !force && (steps >= 16 || std.sys.Clock.now() - begin >= 3000000) { break }
+    }
+    if !vm.react.roots[id].work.draft.stack.is_empty() {
+        vm.react_schedule(id)?
+        return
+    }
+    let draft = std.mem.replace(mut vm.react.roots[id].work.draft,ReactDraft {})
+    vm.react.active = active
+    vm.react.background = was_background
+    if background {
+        let work = std.mem.replace(mut vm.react.roots[id].work,ReactWork {})
+        if work.replacement is .Some(next) { vm.react.roots[id].tree = next.clone() }
+        vm.react.roots[id].work.scheduled = work.scheduled
+    }
+    vm.react.roots[id].generation += 1
+    for (index,slot) in draft.hooks {
+        vm.react.roots[id].slots.insert(slot.key.clone(),index)
+        vm.react.hooks[index] = slot.clone()
+    }
+    vm.commit_tree(id,draft.operations)?
+}
+
+pub fn Machine.update_root(mut vm: Machine, id: u64)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if vm.react.roots[id].busy { vm.react.roots[id].dirty = true; return }
+    for _ in 0..50 {
+        vm.react_pass(id,false,true)?
+        if !vm.react.roots[id].dirty {
+            if react_pending(vm.react.roots[id].work) { vm.react_schedule(id)? }
+            return
+        }
+    }
+    fail Fault {msg:"Too many consecutive React state updates"}
+}
+
+pub fn Machine.react_work(mut vm: Machine, id: u64)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    vm.react.roots[id].work.scheduled = false
+    if vm.react.roots[id].closed || !react_pending(vm.react.roots[id].work) { return }
+    vm.react_pass(id,true,false)?
+    if vm.react.roots[id].dirty { vm.update_root(id)? }
+}
+
+pub fn Machine.react_flush(mut vm: Machine)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    for id in 0..vm.react.roots.len() {
+        if !vm.react.roots[id].busy && react_pending(vm.react.roots[id].work) {
+            vm.react_pass(id,true,true)?
+            if vm.react.roots[id].dirty { vm.update_root(id)? }
+        }
+    }
+}

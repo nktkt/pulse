@@ -1,0 +1,84 @@
+namespace pulse
+
+priv fn jsx_sample(code: str) -> str needs { std.sys.Stdio, std.sys.Env, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let vm = Machine {}
+    vm.initialize("page.tsx",[])
+    let tree = match parse_js(code) {
+        .Ok(value) => value
+        .Err(message) => fail Fault { msg: message }
+    }
+    let value = vm.eval(0,tree)?
+    vm.printable(value)?
+}
+
+test "JSX distinguishes markup from text and escapes dynamic attributes" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let html = jsx_sample(r#"
+          const text = '<b>Hello & "friends"</b>'
+          Pulse.render(<div className="box" title={text}>
+            <label htmlFor="name">A &amp; B</label>
+            <input disabled checked={false}/>
+            {text}
+          </div>)
+        "#)?
+        let escaped = "&lt;b&gt;Hello &amp; &quot;friends&quot;&lt;/b&gt;"
+        assert html == "<div class=\"box\" title=\"$escaped\"><label for=\"name\">A &amp; B</label><input disabled>$escaped</div>"
+        assert jsx_sample(r#"<a onClick="bad()" href={'javascript:alert(1)'}>ok</a>"#)? == "<a>ok</a>"
+        assert jsx_sample(r#"Pulse.render(["<hi>",0,false,null,undefined])"#)? == "&lt;hi&gt;0"
+    }
+}
+
+test "TSX components support destructured props, lists, fragments and conditional children" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let html = jsx_sample(r#"
+          type Props = { children: string, tag?: string }
+          const Item = ({children, tag: name = "item"}: Props) => <li className={name}>{children}</li>
+          function List(props) { return <ul>{props.children}</ul> }
+          const list: number[] = [1, 2];
+          <>
+            {/* comment */}
+            {list.length > 0 && <List>{list.map(x => <Item key={x}>{x}</Item>)}</List>}
+            {false ? <b>hidden</b> : <hr/>}
+          </>
+        "#)?
+        assert html == "<ul><li class=\"item\">1</li><li class=\"item\">2</li></ul><hr>"
+    }
+}
+
+test "JSX leaves generics, comparisons and template literals intact" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let output = jsx_sample(r#"
+          const id = <T>(x: T) => x
+          const x = id<number>(2)
+          const msg = `<a>${x}</a>`;
+          <p>{x < 3 ? <i>{msg}</i> : null} &#x1F600; &#60;</p>
+        "#)?
+        assert output == "<p><i>&lt;a&gt;2&lt;/a&gt;</i> 😀 &lt;</p>"
+    }
+}
+
+test "JSX rejects bad nesting, missing expressions, invalid tags and invalid attributes" {
+    assert parse_js("<div>\n<span></div>").is_err()
+    assert parse_js("<p>{x").is_err()
+    assert parse_js("<img id={}/>").is_err()
+    assert parse_js("<p name=a/>").is_err()
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        assert (try jsx_sample(r#"Pulse.jsx("a b", {})"#)).is_err()
+        assert (try jsx_sample(r#"Pulse.jsx("div", {"x y": "z"})"#)).is_err()
+    }
+}
+
+test "JSX and TSX modules run through both bundle modes" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("jsx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.write_text(tmp.join("button.jsx")?,"export const Button = ({children}) => <button>{children}</button>")?
+        let entry = tmp.join("index.tsx")?
+        let src = "import {Button} from './button'; assert.equal(Pulse.render(<Button>OK</Button>), '<button>OK</button>')"
+        for small in [false,true] {
+            let .Ok(program) = load_program(entry,src,small) else { assert false; return }
+            assert program.code.contains("jsx")
+            let _ = jsx_sample(program.code)?
+        }
+    }
+}

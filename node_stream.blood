@@ -1,0 +1,807 @@
+namespace pulse
+
+// Work progresses one chunk per tick, sharing the interpreter queue with
+// process.nextTick. A pending user write owns its input until the callback.
+// No native descriptor is retained in the cloneable JS interpreter state.
+priv struct PendingWrite {
+    chunk: Val
+    size: u64
+    encoding: str
+    callback: Val
+}
+
+@derive(Copy)
+priv struct PipeTarget {
+    id: u64
+    end: bool
+}
+
+priv struct StreamState {
+    target: Val
+    kind: str
+    options: Val
+    can_read: bool
+    can_write: bool
+    object_read: bool
+    object_write: bool
+    read_limit: u64
+    write_limit: u64
+    scheduled: bool = false
+    paused: bool = false
+    flowing: bool = false
+    demand: bool = false
+    pulling: bool = false
+    eof: bool = false
+    ended: bool = false
+    ending: bool = false
+    finished: bool = false
+    closed: bool = false
+    destroyed: bool = false
+    error: Val = .Undef
+    decoder: Val = .Undef
+    iterator: Val = .Undef
+    next_chunk: Val = .Undef
+    input: Vec<Val> = []
+    position: u64 = 0
+    ready: Vec<Val> = []
+    read_size: u64 = 0
+    writes: Vec<PendingWrite> = []
+    write_size: u64 = 0
+    writing: bool = false
+    sequence: u64 = 0
+    corked: u64 = 0
+    need_drain: bool = false
+    finalizing: bool = false
+    pipes: Vec<PipeTarget> = []
+    upstream: Vec<u64> = []
+    path: str = ""
+    opened: bool = false
+    bytes: u64 = 0
+    end_offset: u64 = std.u64.MAX
+    append: bool = false
+}
+
+priv struct StreamWait {
+    ids: Vec<u64>
+    callback: Val = .Undef
+    resolve: Val = .Undef
+    reject: Val = .Undef
+    output: Val = .Undef
+    settled: bool = false
+}
+
+pub struct StreamRuntime {
+    states: Vec<StreamState> = []
+    waiting: Vec<StreamWait> = []
+}
+
+pub fn stream_api_name(name: str) -> bool {
+    name is "stream" | "fs.createReadStream" | "fs.createWriteStream" | "Pulse.iterate" ||
+        name.starts_with("stream.") || name.starts_with("@pulse:stream:")
+}
+
+priv fn Machine.stream_id(vm: Machine, target: Val) -> Option<u64> {
+    if target is .Obj(i) { return vm.heap[i].stream }
+    .None
+}
+
+pub fn stream_prop(vm: Machine, target: Val, key: str) -> Option<Val> {
+    let id = vm.stream_id(target)?
+    let s = vm.streams.states[id]
+    match key {
+        "readable" => .Some(.Bool(s.can_read && !s.ended && !s.destroyed))
+        "writable" => .Some(.Bool(s.can_write && !s.ending && !s.destroyed))
+        "readableEnded" => .Some(.Bool(s.ended))
+        "writableEnded" => .Some(.Bool(s.ending))
+        "writableFinished" => .Some(.Bool(s.finished))
+        "readableFlowing" => .Some(.Bool(s.flowing && !s.paused))
+        "readableLength" => .Some(.Num(s.read_size.to_f64()))
+        "writableLength" => .Some(.Num(s.write_size.to_f64()))
+        "writableNeedDrain" => .Some(.Bool(s.need_drain))
+        "readableHighWaterMark" => .Some(.Num(s.read_limit.to_f64()))
+        "writableHighWaterMark" => .Some(.Num(s.write_limit.to_f64()))
+        "readableObjectMode" => .Some(.Bool(s.object_read))
+        "writableObjectMode" => .Some(.Bool(s.object_write))
+        "destroyed" => .Some(.Bool(s.destroyed))
+        "closed" => .Some(.Bool(s.closed))
+        "errored" => .Some(if s.error is .Undef { .Null } else { s.error.clone() })
+        "bytesRead" | "bytesWritten" => .Some(.Num(s.bytes.to_f64()))
+        "path" if !s.path.is_empty() => .Some(.Str(s.path.clone()))
+        "pipe" | "unpipe" | "push" | "read" | "write" | "end" | "pause" | "resume" |
+        "isPaused" | "destroy" | "setEncoding" | "toArray" | "cork" | "uncork" |
+        "on" | "once" | "addListener" | "prependListener" | "prependOnceListener" =>
+            .Some(.Native("stream.prototype.$key"))
+        _ => .None
+    }
+}
+
+priv fn Machine.wake_stream(mut vm: Machine, id: u64) {
+    if vm.streams.states[id].scheduled || vm.streams.states[id].closed { return }
+    vm.streams.states[id].scheduled = true
+    vm.events.ticks.push([.Native("@pulse:stream:pump"),.Num(id.to_f64())])
+}
+
+priv fn Machine.stream_event(mut vm: Machine, id: u64, key: str, move args: Vec<Val>)
+    needs {std.sys.Stdio,std.sys.Fs,std.tasks.Tasks,std.sys.Clock} fails {Fault} {
+    let target = vm.streams.states[id].target.clone()
+    let argv: Vec<Val> = [.Str(key.clone())]
+    for a in move args { argv.push(move a) }
+    let _ = vm.event_op("events.prototype.emit",target,argv)?
+}
+
+priv fn Machine.stream_option(vm: Machine, id: u64, name: str) -> Val {
+    vm.get_prop(vm.streams.states[id].options,name)
+}
+
+priv fn stream_count(value: Val, default_value: u64) -> u64 fails {Fault} {
+    if value is .Undef { return default_value }
+    let n = value.number()
+    if !n.is_finite() || n < 0.0 || n > 9007199254740991.0 || n.trunc() != n {
+        fail Fault {msg:"Invalid stream offset or highWaterMark"}
+    }
+    n.to_u64()
+}
+
+priv fn Machine.stream_encoding(mut vm: Machine, id: u64, encoding: Val)
+    needs {std.sys.Stdio,std.sys.Fs,std.tasks.Tasks,std.sys.Clock} fails {Fault} {
+    let decoder = vm.query_api("string_decoder.StringDecoder",.Undef,[encoding.clone()])?
+    vm.streams.states[id].decoder = move decoder
+}
+
+priv fn Machine.new_stream(mut vm: Machine, kind: str, first: Val, second: Val) -> Val
+    needs {std.sys.Stdio,std.sys.Fs,std.tasks.Tasks,std.sys.Clock} fails {Fault} {
+    let file = kind is "fs.createReadStream" | "fs.createWriteStream"
+    let from = kind == "stream.Readable.from"
+    let options = if file || from { second } else { first }
+    let mode = vm.get_prop(options,"objectMode")
+    let objects = if mode is .Undef { from } else { mode.truth() }
+    let read_obj = objects || vm.get_prop(options,"readableObjectMode").truth()
+    let write_obj = objects || vm.get_prop(options,"writableObjectMode").truth()
+    let high = vm.get_prop(options,"highWaterMark")
+    let r = if high is .Undef { vm.get_prop(options,"readableHighWaterMark") } else { high.clone() }
+    let w = if high is .Undef { vm.get_prop(options,"writableHighWaterMark") } else { high.clone() }
+    let id = vm.streams.states.len()
+    let target = vm.alloc(Cell {tag:"emitter",stream:.Some(id)})
+    let state = StreamState {
+        target:target.clone(),kind:kind.clone(),options:options.clone(),
+        can_read: !(kind is "stream.Writable" | "fs.createWriteStream"),
+        can_write: !(kind is "stream.Readable" | "stream.Readable.from" | "fs.createReadStream"),
+        object_read:read_obj,object_write:write_obj,
+        read_limit:stream_count(r,if from {1} else if read_obj {16} else {65536})?,
+        write_limit:stream_count(w,if write_obj {16} else {65536})?
+    }
+    if from {
+        if first is .Str(_) || first is .Obj(i) && vm.heap[i].tag == "buffer" {
+            state.input.push(first.clone())
+        } else { state.input = vm.iter_values(first)? }
+    }
+    if file {
+        state.path = if first is .Obj(_) { vm.display(vm.get_prop(first,"pathname")) } else { vm.display(first) }
+        state.position = stream_count(vm.get_prop(options,"start"),0)?
+        state.end_offset = stream_count(vm.get_prop(options,"end"),std.u64.MAX)?
+        if state.end_offset < state.position { fail Fault {msg:"Stream end precedes start"} }
+        let flags = vm.get_prop(options,"flags")
+        state.append = flags == .Str("a")
+        if !(flags is .Undef) && !state.append && flags != .Str("r") && flags != .Str("w") {
+            fail Fault {msg:"Unsupported stream file flags"}
+        }
+    }
+    let encoding = if options is .Str(_) { options.clone() } else { vm.get_prop(options,"encoding") }
+    vm.streams.states.push(move state)
+    if encoding is .Str(_) && vm.streams.states[id].can_read { vm.stream_encoding(id,encoding)? }
+    if file { vm.wake_stream(id) }
+    target
+}
+
+priv fn Machine.chunk_size(vm: Machine, chunk: Val, objects: bool) -> u64 {
+    if objects { return 1 }
+    if chunk is .Str(s) { return s.len() }
+    if chunk is .Obj(i) && vm.heap[i].tag == "buffer" { return vm.heap[i].buffer.len }
+    0
+}
+
+priv fn Machine.stream_chunk(mut vm: Machine, chunk: Val, encoding: str, object: bool) -> Val fails {Fault} {
+    if chunk is .Null { fail Fault {msg:"A stream chunk cannot be null"} }
+    if object { return chunk.clone() }
+    if chunk is .Obj(i) && vm.heap[i].tag == "buffer" { return chunk.clone() }
+    if chunk is .Str(s) { return vm.make_buffer(buffer_encode(s,encoding)?) }
+    fail Fault {msg:"Expected a string or Buffer stream chunk"}
+}
+
+priv fn Machine.push_chunk(mut vm: Machine, id: u64, value: Val, encoding: str) -> bool
+    needs {std.sys.Stdio,std.sys.Fs,std.tasks.Tasks,std.sys.Clock} fails {Fault} {
+    if vm.streams.states[id].destroyed { return false }
+    if vm.streams.states[id].eof {
+        if value is .Null { return false }
+        fail Fault {msg:"Cannot push after end of stream"}
+    }
+    let objects = vm.streams.states[id].object_read
+    let decoder = vm.streams.states[id].decoder.clone()
+    vm.streams.states[id].pulling = false
+    let chunk = if value is .Null {
+        vm.streams.states[id].eof = true
+        if decoder is .Undef { Val.Null } else { vm.query_api("string_decoder.end",decoder,[])? }
+    } else {
+        let data = vm.stream_chunk(value,encoding,objects)?
+        if decoder is .Undef { data } else { vm.query_api("string_decoder.write",decoder,[move data])? }
+    }
+    let size = vm.chunk_size(chunk,objects)
+    if !(chunk is .Null) && size > 0 {
+        vm.streams.states[id].read_size += size
+        vm.streams.states[id].ready.push(move chunk)
+    }
+    vm.wake_stream(id)
+    !vm.streams.states[id].eof && vm.streams.states[id].read_size < vm.streams.states[id].read_limit
+}
+
+priv fn stream_open(path: str, read: bool, append: bool) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let how: std.sys.OpenHow = if read { .Read } else if append { .Append } else { .Truncate }
+    let fd = std.sys.Fs.open(path,how)?
+    std.sys.Fs.close(move fd)?
+}
+
+priv fn stream_read(path: str, position: u64, size: u64) -> Vec<u8> needs {std.sys.Fs} fails {std.sys.IoError} {
+    let fd = std.sys.Fs.open(path,.Read)?
+    defer std.sys.Fs.close(move fd)?
+    let data = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd,position,size,mut data)?
+    std.bytes.Bytes.into_vec(move data)
+}
+
+priv fn stream_write(path: str, position: u64, append: bool, data: Vec<u8>) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let fd = std.sys.Fs.open(path,if append { .Append } else { .WriteOnly })?
+    defer std.sys.Fs.close(move fd)?
+    if append { std.sys.Fs.write_all(fd,data)?; return }
+    let offset: u64 = 0
+    while offset < data.len() {
+        let n = std.sys.Fs.write_at(fd,position+offset,data.view_of()[offset..])?
+        if n == 0 { fail std.sys.IoError {kind:.UnexpectedEof,path:path.clone()} }
+        offset += n
+    }
+}
+
+priv fn Machine.pull_chunk(mut vm: Machine, id: u64)
+    needs {std.sys.Stdio,std.sys.Fs,std.tasks.Tasks,std.sys.Clock} fails {Fault} {
+    if vm.streams.states[id].pulling || vm.streams.states[id].eof { return }
+    let pos = vm.streams.states[id].position
+    let limit = std.num.clamp(vm.streams.states[id].read_limit,1,8388608)
+    match vm.streams.states[id].kind.clone() {
+        "stream.Readable.from" => {
+            if pos >= vm.streams.states[id].input.len() { let _ = vm.push_chunk(id,.Null,"")?; return }
+            let input = vm.streams.states[id].input[pos].clone()
+            vm.streams.states[id].position += 1
+            vm.streams.states[id].pulling = true
+            let value = vm.wait_result(input)?
+            let _ = vm.push_chunk(id,value,"utf8")?
+        }
+        "fs.createReadStream" => {
+            let end = vm.streams.states[id].end_offset
+            if pos > end { let _ = vm.push_chunk(id,.Null,"")?; return }
+            let size = if end-pos < limit { end-pos+1 } else { limit }
+            let bytes = stream_read(vm.streams.states[id].path,pos,size) catch {
+                e => fail Fault {msg:"${e.path}: ${e.kind.message()}"}
+            }
+            if bytes.is_empty() { let _ = vm.push_chunk(id,.Null,"")?; return }
+            vm.streams.states[id].position += bytes.len()
+            vm.streams.states[id].bytes += bytes.len()
+            let value = vm.make_buffer(move bytes)
+            let _ = vm.push_chunk(id,value,"utf8")?
+        }
+        _ => {
+            let read = vm.stream_option(id,"read")
+            if read is .Undef { return }
+            let target = vm.streams.states[id].target.clone()
+            vm.streams.states[id].pulling = true
+            let value = vm.call(read,target,[.Num(limit.to_f64())])?
+            let _ = vm.wait_result(value)?
+        }
+    }
+}
+
+priv fn Machine.queue_write(mut vm: Machine, id: u64, value: Val, enc: Val, callback: Val) -> bool fails {Fault} {
+    if !vm.streams.states[id].can_write { fail Fault {msg:"Stream is not writable"} }
+    if vm.streams.states[id].ending || vm.streams.states[id].destroyed { fail Fault {msg:"write after end"} }
+    let encoding = if enc is .Str(s) { s.clone() } else { "utf8" }
+    let objects = vm.streams.states[id].object_write
+    let plain = value is .Str(_) && vm.stream_option(id,"decodeStrings") == .Bool(false)
+    let data = vm.stream_chunk(value,encoding,objects || plain)?
+    let size = vm.chunk_size(data,objects)
+    let codec = if data is .Obj(i) && vm.heap[i].tag == "buffer" { "buffer" } else { encoding }
+    vm.streams.states[id].writes.push(PendingWrite {chunk:move data,encoding:move codec,size,callback:callback.clone()})
+    vm.streams.states[id].write_size += size
+    let room = vm.streams.states[id].write_size < vm.streams.states[id].write_limit
+    if !room { vm.streams.states[id].need_drain = true }
+    vm.wake_stream(id)
+    room
+}
+
+priv fn Machine.complete_write(mut vm: Machine, id: u64, error: Val, result: Val)
+    needs {std.sys.Stdio,std.sys.Fs,std.tasks.Tasks,std.sys.Clock} fails {Fault} {
+    if !vm.streams.states[id].writing || vm.streams.states[id].destroyed { return }
+    vm.streams.states[id].writing = false
+    if !(error is .Null | .Undef) {
+        vm.streams.states[id].error = error.clone()
+        vm.wake_stream(id)
+        return
+    }
+    let transform = vm.streams.states[id].kind is "stream.Transform" | "stream.PassThrough"
+    if transform && !(result is .Null | .Undef) { let _ = vm.push_chunk(id,result,"utf8")? }
+    if vm.streams.states[id].finalizing {
+        vm.streams.states[id].finished = true
+        if transform && !vm.streams.states[id].eof { let _ = vm.push_chunk(id,.Null,"")? }
+        vm.stream_event(id,"finish",[])?
+    } else {
+        let write = vm.streams.states[id].writes.remove(0) ?? fail Fault {msg:"Missing pending stream write"}
+        vm.streams.states[id].write_size -= write.size
+        if write.callback.js_type() == "function" { vm.events.ticks.push([write.callback.clone(),.Null]) }
+        if vm.streams.states[id].need_drain && vm.streams.states[id].writes.is_empty() {
+            vm.streams.states[id].need_drain = false
+            vm.stream_event(id,"drain",[])?
+            let sources = vm.streams.states[id].upstream.clone()
+            for source in sources { vm.wake_stream(source) }
+        }
+    }
+    vm.wake_stream(id)
+}
+
+// User callbacks receive a generation-specific completion function. It can
+// safely be passed to a timer without acknowledging the following write.
+priv fn Machine.start_write(mut vm: Machine, id: u64)
+    needs {std.sys.Stdio,std.sys.Fs,std.tasks.Tasks,std.sys.Clock} fails {Fault} {
+    let kind = vm.streams.states[id].kind.clone()
+    let transforming = kind == "stream.Transform" || kind == "stream.PassThrough"
+    let final = vm.streams.states[id].writes.is_empty()
+    let sequence = vm.streams.states[id].sequence+1
+    vm.streams.states[id].sequence = sequence
+    vm.streams.states[id].writing = true
+    vm.streams.states[id].finalizing = final
+    let cb = Val.Native("@pulse:stream:done:$id:$sequence")
+    let fn_name = if final { if transforming { "flush" } else { "final" } }
+        else if transforming { "transform" } else { "write" }
+    let callback = vm.stream_option(id,fn_name)
+    let args: Vec<Val> = []
+    if final {
+        if callback is .Undef { vm.complete_write(id,.Null,.Undef)?; return }
+    } else {
+        let request = vm.streams.states[id].writes[0].clone()
+        if kind == "stream.PassThrough" { vm.complete_write(id,.Null,request.chunk)?; return }
+        if kind == "fs.createWriteStream" {
+            let data = vm.buffer_bytes(request.chunk) ?? std.bytes.of_str(vm.display(request.chunk))
+            let s = vm.streams.states[id]
+            stream_write(s.path,s.position,s.append,data) catch {
+                e => fail Fault {msg:"${e.path}: ${e.kind.message()}"}
+            }
+            vm.streams.states[id].position += data.len()
+            vm.streams.states[id].bytes += data.len()
+            vm.complete_write(id,.Null,.Undef)?
+            return
+        }
+        if callback is .Undef { fail Fault {msg:"Missing $fn_name callback"} }
+        args.push(request.chunk.clone())
+        args.push(.Str(request.encoding.clone()))
+    }
+    args.push(move cb)
+    let target = vm.streams.states[id].target.clone()
+    let returned = vm.call(callback,target,args)?
+    if returned is .Obj(i) && vm.heap[i].tag == "promise" {
+        let yes = Val.Native("@pulse:stream:ok:$id:$sequence")
+        let no = Val.Native("@pulse:stream:fail:$id:$sequence")
+        let _ = vm.promise_api("promise.then",returned,[move yes,move no])?
+    }
+}
+
+priv fn Machine.link_pipe(mut vm: Machine, id: u64, dest: Val, end: bool)
+    needs {std.sys.Stdio,std.sys.Fs,std.tasks.Tasks,std.sys.Clock} fails {Fault} {
+    let out = vm.stream_id(dest) ?? fail Fault {msg:"Expected a writable destination stream"}
+    if id == out || !vm.streams.states[id].can_read || !vm.streams.states[out].can_write {
+        fail Fault {msg:"Invalid stream pipe"}
+    }
+    vm.streams.states[id].pipes.push(PipeTarget {id:out,end})
+    vm.streams.states[out].upstream.push(id)
+    vm.streams.states[id].flowing = true
+    vm.streams.states[id].paused = false
+    let source = vm.streams.states[id].target.clone()
+    vm.stream_event(out,"pipe",[move source])?
+    vm.wake_stream(id)
+}
+
+priv fn Machine.end_output(mut vm: Machine, id: u64) {
+    vm.streams.states[id].ending = true
+    vm.streams.states[id].corked = 0
+    vm.wake_stream(id)
+}
+
+priv fn Machine.blocked(vm: Machine, id: u64) -> bool {
+    for pipe in vm.streams.states[id].pipes {
+        if vm.streams.states[pipe.id].need_drain { return true }
+    }
+    false
+}
+
+priv fn Machine.take_read(mut vm: Machine, id: u64) -> Val {
+    let item = vm.streams.states[id].ready.remove(0) ?? return .Null
+    let size = vm.chunk_size(item,vm.streams.states[id].object_read)
+    vm.streams.states[id].read_size -= size
+    vm.wake_stream(id)
+    item
+}
+
+priv fn Machine.flow_stream(mut vm: Machine, id: u64)
+    needs {std.sys.Stdio,std.sys.Fs,std.tasks.Tasks,std.sys.Clock} fails {Fault} {
+    if vm.streams.states[id].paused || vm.blocked(id) { return }
+    if vm.streams.states[id].ready.is_empty() { vm.pull_chunk(id)? }
+    if !vm.streams.states[id].ready.is_empty() {
+        if !vm.streams.states[id].flowing {
+            vm.streams.states[id].demand = false
+            vm.stream_event(id,"readable",[])?
+            return
+        }
+        let chunk = vm.take_read(id)
+        if !(vm.streams.states[id].next_chunk is .Undef) {
+            let iterator = vm.streams.states[id].iterator.clone()
+            vm.set_prop(iterator,"value",chunk.clone())?
+            vm.streams.states[id].paused = true
+            vm.settle_next(id,true,.Undef)?
+        }
+        let pipes = vm.streams.states[id].pipes.clone()
+        for pipe in pipes { let _ = vm.queue_write(pipe.id,chunk,.Undef,.Undef)? }
+        for i in 0..vm.streams.waiting.len() {
+            if vm.streams.waiting[i].settled || !vm.streams.waiting[i].ids.contains(id) { continue }
+            if vm.streams.waiting[i].output is .Obj(j) { vm.heap[j].items.push(chunk.clone()) }
+        }
+        vm.stream_event(id,"data",[move chunk])?
+        return
+    }
+    if !vm.streams.states[id].eof { return }
+    vm.streams.states[id].ended = true
+    vm.settle_next(id,false,.Undef)?
+    vm.stream_event(id,"end",[])?
+    let pipes = vm.streams.states[id].pipes.clone()
+    for pipe in pipes { if pipe.end { vm.end_output(pipe.id) } }
+}
+
+priv fn Machine.complete_waiters(mut vm: Machine, id: u64, error: Val) -> bool
+    needs {std.sys.Stdio,std.sys.Fs,std.tasks.Tasks,std.sys.Clock} fails {Fault} {
+    let handled = false
+    let failed = !(error is .Undef | .Null)
+    for i in 0..vm.streams.waiting.len() {
+        if vm.streams.waiting[i].settled || !vm.streams.waiting[i].ids.contains(id) { continue }
+        let waiting = vm.streams.waiting[i].clone()
+        if !failed {
+            let all_done = for j in waiting.ids {
+                let s = vm.streams.states[j]
+                if s.can_read && !s.ended || s.can_write && !s.finished { break false }
+            } else { true }
+            if !all_done { continue }
+        }
+        handled = true
+        vm.streams.waiting[i].settled = true
+        if failed {
+            for j in waiting.ids {
+                if j != id {
+                    vm.streams.states[j].destroyed = true
+                    vm.wake_stream(j)
+                }
+            }
+        }
+        if waiting.callback.js_type() == "function" {
+            vm.events.ticks.push([waiting.callback.clone(),if failed {error.clone()} else {.Null}])
+        } else if failed {
+            let _ = vm.call(waiting.reject,.Undef,[error.clone()])?
+        } else {
+            let _ = vm.call(waiting.resolve,.Undef,[waiting.output.clone()])?
+        }
+    }
+    handled
+}
+
+priv fn Machine.close_stream(mut vm: Machine, id: u64, error: Val)
+    needs {std.sys.Stdio,std.sys.Fs,std.tasks.Tasks,std.sys.Clock} fails {Fault} {
+    if vm.streams.states[id].closed { return }
+    vm.streams.states[id].closed = true
+    vm.streams.states[id].destroyed = true
+    vm.streams.states[id].error = error.clone()
+    let failed = !(error is .Undef | .Null)
+    let premature = vm.streams.states[id].can_read && !vm.streams.states[id].ended ||
+        vm.streams.states[id].can_write && !vm.streams.states[id].finished
+    let cause = if !failed && premature { vm.error_value("Error","Premature stream close") } else { error.clone() }
+    let consumed = !(vm.streams.states[id].next_chunk is .Undef)
+    vm.settle_next(id,false,cause)?
+    let handled = vm.complete_waiters(id,cause)? || consumed
+    if failed {
+        for request in vm.streams.states[id].writes {
+            if request.callback.js_type() == "function" { vm.events.ticks.push([request.callback.clone(),error.clone()]) }
+        }
+        let target = vm.streams.states[id].target.clone()
+        let count = vm.event_op("events.prototype.listenerCount",target,[.Str("error")])?
+        if !handled || count.truth() { vm.stream_event(id,"error",[error.clone()])? }
+    }
+    vm.stream_event(id,"close",[])?
+}
+
+priv fn Machine.pump_stream(mut vm: Machine, id: u64)
+    needs {std.sys.Stdio,std.sys.Fs,std.tasks.Tasks,std.sys.Clock} fails {Fault} {
+    vm.streams.states[id].scheduled = false
+    if vm.streams.states[id].closed { return }
+    if vm.streams.states[id].destroyed || !(vm.streams.states[id].error is .Undef) { return }
+    if !vm.streams.states[id].opened && !vm.streams.states[id].path.is_empty() {
+        let file = vm.streams.states[id]
+        stream_open(file.path,file.can_read,file.append) catch {
+            e => fail Fault {msg:"${e.path}: ${e.kind.message()}"}
+        }
+        vm.streams.states[id].opened = true
+        vm.stream_event(id,"open",[])?
+        vm.stream_event(id,"ready",[])?
+    }
+    if vm.streams.states[id].can_read && !vm.streams.states[id].ended &&
+        (vm.streams.states[id].flowing || vm.streams.states[id].demand) {
+        vm.flow_stream(id)?
+    }
+    let s = vm.streams.states[id]
+    let full = !s.ready.is_empty() && s.read_size >= s.read_limit
+    if s.can_write && !s.writing && !s.finished && s.corked == 0 && !full &&
+        (!s.writes.is_empty() || s.ending) && !s.destroyed {
+        vm.start_write(id)?
+    }
+}
+
+priv fn Machine.stream_tick(mut vm: Machine, id: u64)
+    needs {std.sys.Stdio,std.sys.Fs,std.tasks.Tasks,std.sys.Clock} fails {Fault} {
+    if (try vm.pump_stream(id)) is .Err(e) {
+        if e.kind == "exit" { fail e.clone() }
+        let reason = vm.fault_value(e)
+        vm.close_stream(id,reason)?
+        return
+    }
+    let s = vm.streams.states[id]
+    if s.destroyed || !(s.error is .Undef) || ((!s.can_read || s.ended) && (!s.can_write || s.finished)) {
+        let error = s.error.clone()
+        vm.close_stream(id,error)?
+    }
+}
+
+priv fn Machine.watch_streams(mut vm: Machine, name: str, args: Vec<Val>) -> Val
+    needs {std.sys.Stdio,std.sys.Fs,std.tasks.Tasks,std.sys.Clock} fails {Fault} {
+    let pipeline = name.ends_with(".pipeline")
+    let collect = name == "stream.prototype.toArray"
+    let promised = name.starts_with("stream.promises.") || collect
+    let values = args.clone()
+    let callback = if promised { Val.Undef } else {
+        let f = values.pop() ?? fail Fault {msg:"Expected stream callback"}
+        if f.js_type() != "function" { fail Fault {msg:"Expected stream callback"} }
+        f
+    }
+    if values.is_empty() { fail Fault {msg:"Missing stream"} }
+    if pipeline && values.len() == 1 { values = vm.iter_values(values[0])? }
+    if pipeline && values.len() < 2 { fail Fault {msg:"pipeline requires a readable and a writable"} }
+    let ids: Vec<u64> = []
+    for i in 0..values.len() {
+        if !pipeline && i > 0 { break }
+        if pipeline && i == values.len()-1 { values[i] = vm.stream_sink(values[i])? }
+        if pipeline && i == 0 && vm.stream_id(values[0]).is_none() {
+            values[0] = vm.new_stream("stream.Readable.from",values[0],.Undef)?
+        }
+        ids.push(vm.stream_id(values[i]) ?? fail Fault {msg:"Expected a stream"})
+    }
+    let watcher = StreamWait {ids:ids.clone(),callback:move callback}
+    let result = if promised {
+        let pair = vm.promise_api("Promise.withResolvers",.Undef,[])?
+        watcher.resolve = vm.get_prop(pair,"resolve")
+        watcher.reject = vm.get_prop(pair,"reject")
+        vm.get_prop(pair,"promise")
+    } else if pipeline { values[values.len()-1].clone() } else { Val.Native("@pulse:stream:noop") }
+    if collect {
+        watcher.output = vm.array([])
+        vm.streams.states[ids[0]].flowing = true
+        vm.streams.states[ids[0]].paused = false
+    }
+    if pipeline {
+        for i in 1..ids.len() { vm.link_pipe(ids[i-1],values[i],true)? }
+    }
+    vm.streams.waiting.push(move watcher)
+    for id in ids {
+        if vm.streams.states[id].closed {
+            let error = vm.streams.states[id].error.clone()
+            let _ = vm.complete_waiters(id,error)?
+        } else {
+            vm.wake_stream(id)
+        }
+    }
+    result
+}
+
+priv fn Machine.stream_callback(mut vm: Machine, name: str, a: Val, b: Val) -> Val
+    needs {std.sys.Stdio,std.sys.Fs,std.tasks.Tasks,std.sys.Clock} fails {Fault} {
+    let tokens = name.split(":")
+    if tokens.len() != 5 { fail Fault {msg:"Invalid stream callback"} }
+    let id = std.num.parse_u64(tokens[3]) ?? fail Fault {msg:"Invalid stream callback"}
+    let sequence = std.num.parse_u64(tokens[4]) ?? fail Fault {msg:"Invalid stream callback"}
+    if id >= vm.streams.states.len() || sequence != vm.streams.states[id].sequence { return .Undef }
+    if tokens[2] == "ok" { vm.complete_write(id,.Null,a)? }
+    else { vm.complete_write(id,a,b)? }
+    .Undef
+}
+
+pub fn Machine.stream_api(mut vm: Machine, name: str, receiver: Val, args: Vec<Val>) -> Val
+    needs {std.sys.Stdio,std.sys.Fs,std.tasks.Tasks,std.sys.Clock} fails {Fault} {
+    let a = argument(args,0)
+    let b = argument(args,1)
+    let c = argument(args,2)
+    match name {
+        "@pulse:stream:pump" => {
+            vm.stream_tick(a.number().to_u64())?
+            return .Undef
+        }
+        "@pulse:stream:close" => {
+            let source = vm.get_prop(receiver,"source")
+            if vm.stream_id(source) is .Some(id) {
+                if !vm.streams.states[id].ended {
+                    vm.streams.states[id].destroyed = true
+                    vm.wake_stream(id)
+                }
+            }
+            return .Undef
+        }
+        "@pulse:stream:advance" => return vm.advance_stream(receiver)?
+        "@pulse:stream:stdout" | "@pulse:stream:stderr" => {
+            let op = if name == "@pulse:stream:stdout" { "process.stdout.write" } else { "process.stderr.write" }
+            let _ = vm.builtin(op,.Undef,[move a])?
+            let _ = vm.call(c,.Undef,[])?
+            return .Undef
+        }
+        "@pulse:stream:noop" => return .Undef
+        _ if name.starts_with("@pulse:stream:") => return vm.stream_callback(name,a,b)?
+        "stream" | "stream.Stream" => return vm.event_op("events",.Undef,[])?
+        "stream.Readable.from" | "stream.Readable" | "stream.Writable" | "stream.Duplex" |
+        "stream.Transform" | "stream.PassThrough" | "fs.createReadStream" | "fs.createWriteStream" =>
+            return vm.new_stream(name,a,b)?
+        "stream.promises.pipeline" | "stream.pipeline" | "stream.finished" | "stream.promises.finished" =>
+            return vm.watch_streams(name,args)?
+        "Pulse.iterate" => {
+            let input = if vm.stream_id(a).is_some() { a.clone() }
+                else if a is .Str(_) || (a is .Obj(i) && vm.heap[i].tag == "buffer") {
+                    let items = vm.array(vm.iter_values(a)?)
+                    vm.new_stream("stream.Readable.from",items,.Undef)?
+                } else { vm.new_stream("stream.Readable.from",a,.Undef)? }
+            let iterator = Cell {tag:"stream_iterator"}
+            iterator.fields.insert("source",move input)
+            iterator.fields.insert("advance",.Native("@pulse:stream:advance"))
+            iterator.fields.insert("close",.Native("@pulse:stream:close"))
+            return vm.alloc(move iterator)
+        }
+        "stream.isReadable" => return .Bool(vm.get_prop(a,"readable").truth())
+        "stream.isWritable" => return .Bool(vm.get_prop(a,"writable").truth())
+        "stream.isDestroyed" => return .Bool(vm.get_prop(a,"destroyed").truth())
+        _ => {}
+    }
+    if !name.starts_with("stream.prototype.") { fail Fault {msg:"Unsupported stream API $name"} }
+    let id = vm.stream_id(receiver) ?? fail Fault {msg:"Expected stream receiver"}
+    let op = name["stream.prototype.".len()..]
+    match op {
+        "on" | "once" | "addListener" | "prependListener" | "prependOnceListener" => {
+            let _ = vm.event_op("events.prototype.$op",receiver,args)?
+            if a == .Str("data") { vm.streams.states[id].flowing = true }
+            if a == .Str("readable") { vm.streams.states[id].demand = true }
+            vm.wake_stream(id)
+        }
+        "pipe" => {
+            let sink = vm.stream_sink(a)?
+            vm.link_pipe(id,sink,vm.get_prop(b,"end") != .Bool(false))?
+            return a
+        }
+        "unpipe" => {
+            let pipes = vm.streams.states[id].pipes.clone()
+            vm.streams.states[id].pipes.clear()
+            for pipe in pipes {
+                if a is .Undef || vm.stream_id(a) == .Some(pipe.id) {
+                    vm.stream_event(pipe.id,"unpipe",[receiver.clone()])?
+                } else { vm.streams.states[id].pipes.push(pipe) }
+            }
+            if vm.streams.states[id].pipes.is_empty() { vm.streams.states[id].paused = true }
+        }
+        "toArray" => return vm.watch_streams(name,[receiver.clone()])?
+        "setEncoding" => vm.stream_encoding(id,a)?
+        "isPaused" => return .Bool(vm.streams.states[id].paused || vm.blocked(id))
+        "pause" => {
+            vm.streams.states[id].paused = true
+            vm.stream_event(id,"pause",[])?
+        }
+        "resume" => {
+            vm.streams.states[id].paused = false
+            vm.streams.states[id].flowing = true
+            vm.stream_event(id,"resume",[])?
+            vm.wake_stream(id)
+        }
+        "push" => {
+            let encoding = if b is .Str(s) { s.clone() } else { "utf8" }
+            return .Bool(vm.push_chunk(id,a,encoding)?)
+        }
+        "read" => {
+            vm.streams.states[id].demand = true
+            vm.wake_stream(id)
+            if a == .Num(0.0) { return .Null }
+            if vm.streams.states[id].ready.is_empty() && !vm.streams.states[id].ended &&
+                (vm.streams.states[id].path.is_empty() || vm.streams.states[id].opened) {
+                vm.pull_chunk(id)?
+            }
+            if a is .Num(n) && n > 0.0 && !vm.streams.states[id].object_read &&
+                !vm.streams.states[id].ready.is_empty() {
+                let first = vm.streams.states[id].ready[0].clone()
+                if first is .Obj(i) && vm.heap[i].tag == "buffer" && n < vm.heap[i].buffer.len.to_f64() {
+                    let part = vm.buffer_op("Buffer.prototype.subarray",first,[.Num(0.0),a.clone()])?
+                    let rest = vm.buffer_op("Buffer.prototype.subarray",first,[a.clone()])?
+                    vm.streams.states[id].ready[0] = move rest
+                    vm.streams.states[id].read_size -= n.to_u64()
+                    return part
+                }
+            }
+            return vm.take_read(id)
+        }
+        "write" => {
+            let callback = if b.js_type() == "function" { b } else { c }
+            return .Bool(vm.queue_write(id,a,b,callback)?)
+        }
+        "end" => {
+            let callback = if a.js_type() == "function" { a } else if b.js_type() == "function" { b } else { c }
+            if callback.js_type() == "function" {
+                let _ = vm.event_op("events.prototype.once",receiver,[.Str("finish"),callback.clone()])?
+            }
+            if !(a is .Undef | .Null) && a.js_type() != "function" { let _ = vm.queue_write(id,a,b,.Undef)? }
+            vm.end_output(id)
+        }
+        "destroy" => {
+            vm.streams.states[id].destroyed = true
+            if !(a is .Null | .Undef) { vm.streams.states[id].error = a.clone() }
+            vm.wake_stream(id)
+        }
+        "cork" => { vm.streams.states[id].corked += 1; return .Undef }
+        "uncork" => {
+            if vm.streams.states[id].corked > 0 { vm.streams.states[id].corked -= 1 }
+            vm.wake_stream(id)
+            return .Undef
+        }
+        _ => fail Fault {msg:"Unsupported stream method $op"}
+    }
+    receiver.clone()
+}
+
+
+priv fn Machine.stream_sink(mut vm: Machine, dest: Val) -> Val
+    needs {std.sys.Stdio,std.sys.Fs,std.tasks.Tasks,std.sys.Clock} fails {Fault} {
+    if dest != .Native("process.stdout") && dest != .Native("process.stderr") { return dest.clone() }
+    let method = if dest == .Native("process.stdout") { "@pulse:stream:stdout" } else { "@pulse:stream:stderr" }
+    let options = Cell {}
+    options.fields.insert("write",.Native(move method))
+    let opts = vm.alloc(move options)
+    vm.new_stream("stream.Writable",opts,.Undef)?
+}
+
+priv fn Machine.advance_stream(mut vm: Machine, iterator: Val) -> Val
+    needs {std.sys.Stdio,std.sys.Fs,std.tasks.Tasks,std.sys.Clock} fails {Fault} {
+    let source = vm.get_prop(iterator,"source")
+    let id = vm.stream_id(source) ?? fail Fault {msg:"Expected an iterable stream"}
+    if !vm.streams.states[id].can_read { fail Fault {msg:"Not a readable stream"} }
+    if !(vm.streams.states[id].error is .Undef) {
+        let error = vm.streams.states[id].error.clone()
+        return vm.promise_api("Promise.reject",.Undef,[move error])?
+    }
+    if vm.streams.states[id].ended || vm.streams.states[id].closed { return .Bool(false) }
+    if !(vm.streams.states[id].next_chunk is .Undef) { fail Fault {msg:"Concurrent stream reads are unsupported"} }
+    let pair = vm.promise_api("Promise.withResolvers",.Undef,[])?
+    let wait = vm.get_prop(pair,"promise")
+    vm.streams.states[id].iterator = iterator.clone()
+    vm.streams.states[id].next_chunk = move pair
+    vm.streams.states[id].flowing = true
+    vm.streams.states[id].paused = false
+    vm.wake_stream(id)
+    wait
+}
+
+priv fn Machine.settle_next(mut vm: Machine, id: u64, available: bool, error: Val)
+    needs {std.sys.Stdio,std.sys.Fs,std.tasks.Tasks,std.sys.Clock} fails {Fault} {
+    let pending = std.mem.replace(mut vm.streams.states[id].next_chunk,.Undef)
+    if pending is .Undef { return }
+    let failed = !(error is .Null | .Undef)
+    let complete = vm.get_prop(pending,if failed { "reject" } else { "resolve" })
+    let _ = vm.call(complete,.Undef,[if failed { error.clone() } else { .Bool(available) }])?
+}

@@ -1,0 +1,55 @@
+namespace pulse
+
+test "scripts preserve quoted words, empty strings, and literal extra arguments" {
+    let script = "  pulse\trun 'hello world.ts' \"日本 語\" a\\ b '' --out=\"a b\"  "
+    let result = script_args(script, ["a; b", "", "x | y"])
+    assert result == .Ok(["run", "hello world.ts", "日本 語", "a b", "", "--out=a b", "a; b", "", "x | y"])
+    assert script_args("pulse -e 'console.log(1);'", []) == .Ok(["-e", "console.log(1);"])
+    assert script_args("pulse run \"say \\\"hi\\\"\"", []) == .Ok(["run", "say \"hi\""])
+    assert script_args("pulse demo.ts", ["--watch"]) == .Ok(["demo.ts", "--watch"])
+}
+
+test "scripts reject other programs, shell operators and malformed quoting" {
+    for script in ["", "pulse", "npm run start", "pulse2 run", "pulse test | other",
+        "pulse run; other", "pulse test && pulse test", "pulse a > b", "pulse a < b",
+        "pulse test\npulse run", "pulse test `other`", "pulse test $(other)",
+        "pulse test 'missing", "pulse test \"missing", "pulse test \\"] {
+        assert script_args(script, []).is_err()
+    }
+}
+
+test "watch detects changed size, replacement, deletion and creation" {
+    provide { std.sys.MemFs } {
+        let path = "main.ts"
+        let missing = watched_state(path)
+        std.sys.write_text(path, "v1")?
+        let initial = watched_state(path)
+        assert initial != missing
+        assert initial == watched_state(path)
+        std.sys.write_text(path, "version two")?
+        assert initial != watched_state(path)
+        std.sys.Fs.remove(path)?
+        assert missing == watched_state(path)
+        std.sys.write_text(path, "v2")?
+        assert initial != watched_state(path)
+    }
+}
+
+priv layer EditDuringSleep: std.sys.Clock needs { std.sys.Fs } {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {
+        assert d.ns > 0
+        assert (try std.sys.Fs.remove("dependency.ts")).is_ok()
+    }
+}
+
+test "watch returns when a dependency disappears on the next tick" {
+    provide { std.sys.MemFs, EditDuringSleep } {
+        std.sys.write_text("main.ts", "entry")?
+        std.sys.write_text("dependency.ts", "dep")?
+        wait_for_edit(["main.ts", "dependency.ts"])
+        assert !std.sys.Fs.exists("dependency.ts")?
+    }
+}

@@ -1,0 +1,108 @@
+namespace pulse
+
+// Content-addressed archive cache and isolated dependency trees. Only internal
+// links point to unpacked packages. Tarball entries themselves cannot be links.
+pub fn package_hash(s: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(s))
+}
+
+pub fn graph_key(packages: Map<str,NpmPackage>) -> str {
+    package_hash(std.json.encode(packages))
+}
+
+priv fn cached_archive(pkg: NpmPackage, offline: bool) -> Vec<u8>
+    needs { std.sys.Fs, Registry } fails { PackageError, std.sys.IoError } {
+    let path = ".pulse-cache/${package_hash(pkg.integrity)}.tgz"
+    if std.sys.Fs.exists(path)? {
+        let buf = std.sys.Fs.read_regular_bounded_nofollow(path,67108864)?
+        let data = buf.into_vec()
+        if !registry_integrity(data,pkg.integrity) {
+            fail pkg_error("Integrity check failed for $path. Remove the damaged cache entry and retry.")
+        }
+        return data
+    }
+    if offline { fail pkg_error("Offline: ${pkg.name}@${pkg.version} is not in the archive cache") }
+    let bytes = Registry.get(pkg.tarball,false)?
+    if !registry_integrity(bytes,pkg.integrity) { fail pkg_error("Integrity check failed for ${pkg.name}@${pkg.version}") }
+    std.sys.Fs.write_atomic(path,bytes)?
+    bytes
+}
+
+priv fn check_tree_package(path: str, pkg: NpmPackage) needs { std.sys.Fs } fails { PackageError, std.sys.IoError } {
+    pkg_directory(path)?
+    let obj = pkg_read("$path/package.json")?
+    if pkg_string(obj,"name") != pkg.name || pkg_string(obj,"version") != pkg.version {
+        fail pkg_error("Package identity disagrees with metadata for ${pkg.name}@${pkg.version}")
+    }
+}
+
+@derive(Copy)
+pub struct InstallOptions { offline: bool, frozen: bool }
+
+pub fn install_registry(packages: Map<str,NpmPackage>, options: InstallOptions)
+    needs { std.sys.Fs, Registry, std.sys.Stdio } fails { PackageError, std.sys.IoError } {
+    if packages.is_empty() { return }
+    let key = graph_key(packages)
+    for path in ["node_modules","node_modules/.pulse",".pulse-cache"] {
+        pkg_directory(path)?
+        if !std.sys.Fs.exists(path)? { std.sys.Fs.create_dir_mode(path,448)? }
+    }
+    let root = "node_modules/.pulse/$key"
+    let verify = std.sys.Fs.exists(root)?
+    let stage = root.clone()
+    if verify {
+        pkg_directory(root)?
+    } else {
+        // A previous interrupted attempt must not block a later install.
+        let attempt: u64 = 0
+        loop {
+            stage = "node_modules/.pulse/staging-$key-$attempt"
+            if !std.sys.Fs.exists(stage)? { break }
+            attempt += 1
+            if attempt > 100 { fail pkg_error("Too many staging directories under node_modules/.pulse") }
+        }
+        std.sys.Fs.create_dir_mode(stage,448)?
+    }
+    errdefer {
+        if !verify && (try std.sys.Fs.remove_tree(stage)) is .Err(e) {
+            std.sys.Stdio.eprintln("Cannot clean staging directory $stage: ${e.kind.message()}")
+        }
+    }
+    let budget = ArchiveBudget {}
+    let total: u64 = 0
+    for (id,pkg) in packages.entries() {
+        validate_artifact(id,pkg)?
+        let item = "$stage/${package_hash(id)}"
+        let dir = "$item/package"
+        if verify {
+            pkg_directory(item)?
+            check_tree_package(dir,pkg)?
+        } else {
+            std.sys.Fs.create_dir_mode(item,448)?
+        }
+        if !verify || options.frozen {
+            let bytes = cached_archive(pkg,options.offline)?
+            total += bytes.len()
+            if total > 268435456 { fail pkg_error("npm archives exceed 256 MiB in total") }
+            if registry_unpack(bytes,pkg.integrity,dir,verify,mut budget) is .Err(msg) { fail pkg_error("$id: $msg") }
+            if !verify { check_tree_package(dir,pkg)? }
+        }
+        for (name,version) in pkg.dependencies.entries() {
+            let child = registry_id(name,version)
+            if !packages.contains(child) { fail pkg_error("Missing dependency $child") }
+            let dest = "$item/node_modules/$name"
+            let dirpath = std.path.parent(dest) ?? fail pkg_error("Invalid package path")
+            let parent = if name.starts_with("@") { "../../.." } else { "../.." }
+            let target = "$parent/${package_hash(child)}/package"
+            if verify {
+                pkg_directory("$item/node_modules")?
+                pkg_directory(dirpath)?
+                if (std.sys.Fs.read_link(dest) ?? "") != target { fail pkg_error("Missing or altered dependency link $dest") }
+            } else {
+                std.sys.Fs.make_dir_all(dirpath)?
+                std.sys.Fs.symlink(target,dest)?
+            }
+        }
+    }
+    if !verify { std.sys.Fs.rename(stage,root)? }
+}

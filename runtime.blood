@@ -1,0 +1,80 @@
+namespace pulse
+
+@derive(Copy)
+pub struct Report {
+    code: u8 = 0
+    passed: u64 = 0
+    failed: u64 = 0
+}
+
+priv fn exit_status(value: Val) -> u8 needs { std.sys.Stdio } {
+    let n = value.number()
+    if n.is_finite() && n == n.trunc() && n >= 0.0 && n <= 255.0 { return n.to_u8() }
+    std.sys.Stdio.eprintln("pulse: expected exit code 0..255")
+    1
+}
+
+pub fn Machine.respond(mut vm: Machine, req: WebRequest) -> WebReply needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let input = Cell {}
+    input.fields.insert("method", .Str(req.method.clone()))
+    input.fields.insert("body", .Str(req.body.clone()))
+    input.fields.insert("url", .Str("http://127.0.0.1:${req.port}${req.path}"))
+    input.fields.insert("text", .Native("request.text"))
+    input.fields.insert("json", .Native("request.json"))
+    let value = vm.alloc(move input)
+    let callback = vm.handler.clone()
+    let server = vm.server.clone()
+    vm.set_prop(server,"port",.Num(req.port.to_f64()))?
+    vm.set_prop(server,"url",.Str("http://127.0.0.1:${req.port}/"))?
+    let output = vm.call(callback,.Undef,[move value, move server])?
+    let response = vm.wait_result(output)?
+    vm.drain_jobs()?
+    let status = vm.get_prop(response,"status").number()
+    if !status.is_finite() || status < 200.0 || status > 599.0 || status != status.trunc() {
+        fail Fault { msg:"fetch must return a Response with a valid status" }
+    }
+    WebReply {
+        status: status.to_u64()
+        body: vm.display(vm.get_prop(response,"body"))
+        json: vm.get_prop(response,"json").truth()
+        html: vm.get_prop(response,"html").truth()
+    }
+}
+
+pub fn evaluate(tree: Js, file: str, args: Vec<str>, filter: str) -> Report
+    needs { std.sys.Stdio, std.sys.Env, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process } {
+    let vm = Machine { filter: filter.clone() }
+    vm.started = std.sys.Clock.now()
+    vm.initialize(file,args)
+    if (try vm.variable(0,"process")) is .Ok(.Obj(i)) {
+        vm.heap[i].fields.insert("pid",.Num(std.sys.Process.pid().to_f64()))
+        vm.heap[i].fields.insert("execPath",.Str(std.sys.Process.self_path() ?? "pulse"))
+    }
+    if (try vm.execute(tree)) is .Err(e) {
+        if e.kind == "exit" { return Report { code: exit_status(e.value), passed: vm.passed, failed: vm.failed } }
+        let msg = if e.msg.is_empty() { "Unexpected ${e.kind}" } else { e.msg }
+        std.sys.Stdio.eprintln("$file:${e.line}: $msg")
+        return Report { code: 1, passed: vm.passed, failed: vm.failed }
+    }
+    let process = vm.variable(0,"process") ?? .Undef
+    let code = exit_status(vm.get_prop(process,"exitCode"))
+    if vm.failed > 0 { code = 1 }
+    if code == 0 && vm.handler == .Native("http.dispatch") {
+        return Report { code: vm.listen_http(), passed:vm.passed, failed:vm.failed }
+    }
+    if code == 0 && vm.handler is .Func(_) {
+        let port = vm.get_prop(vm.server,"port").number().to_u16()
+        code = serve_local(port) { req =>
+            // Request-local allocation lifetime. The startup environment is immutable between requests.
+            let session = vm.clone()
+            match (try session.respond(req)) {
+                .Ok(reply) => reply
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("pulse serve: ${e.msg}")
+                    WebReply { status: 500, body: "Internal Server Error" }
+                }
+            }
+        }
+    }
+    Report { code, passed: vm.passed, failed: vm.failed }
+}
